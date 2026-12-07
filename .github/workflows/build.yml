@@ -1,0 +1,36 @@
+# Builds the Windows exe and the macOS app on GitHub's machines.
+# Push this folder to a GitHub repo, then open Actions -> "Build apps" -> Run workflow
+# (it also runs on every push). Download the results from the run's "Artifacts" section.
+name: Build apps
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install pyinstaller sv-ttk
+      - run: pyinstaller --noconfirm --onefile --windowed --collect-data sv_ttk --name PC-Parts-Inventory pc_inventory.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PC-Parts-Inventory-Windows
+          path: dist/PC-Parts-Inventory.exe
+
+  macos:
+    runs-on: macos-latest   # Apple Silicon (M1 and newer)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: bash build_macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PC-Parts-Inventory-macOS
+          path: dist/PC-Parts-Inventory-macOS.zip

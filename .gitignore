@@ -1,0 +1,6 @@
+dist/
+build/
+.buildenv/
+*.spec
+inventory.db
+__pycache__/
