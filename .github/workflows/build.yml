@@ -4,7 +4,8 @@
 # To publish a new version (the apps' "Check for Updates" picks it up):
 #   1. set APP_VERSION in pc_inventory.py, e.g. "1.2.0", and commit
 #   2. git tag v1.2.0 && git push origin main v1.2.0
-# The tag run makes a GitHub Release with both apps attached.
+#      (or on GitHub: Releases -> Draft a new release -> new tag v1.2.0 on main -> Publish)
+# The tag run attaches both apps to the GitHub Release (creating it if needed).
 name: Build apps
 
 on:
@@ -69,6 +70,12 @@ jobs:
       - run: ls -la dist
       - env:
           GH_TOKEN: ${{ github.token }}
+        # Works whether the tag was pushed with git or created on GitHub's "Draft a new release" page.
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "PC Parts Inventory $GITHUB_REF_NAME" \
-            --generate-notes dist/PC-Parts-Inventory.exe dist/PC-Parts-Inventory-macOS.zip
+          files="dist/PC-Parts-Inventory.exe dist/PC-Parts-Inventory-macOS.zip"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $files --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" $files --repo "$GITHUB_REPOSITORY" \
+              --title "PC Parts Inventory $GITHUB_REF_NAME" --generate-notes
+          fi

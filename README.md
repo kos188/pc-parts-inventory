@@ -94,7 +94,7 @@ To update automatically, install the **Auto Update Applications** plugin from Co
 ## Releasing a new version
 
 1. Set `APP_VERSION` in `pc_inventory.py`, for example `"1.2.0"`, and commit.
-2. Run `git tag v1.2.0 && git push origin main v1.2.0`.
+2. Run `git tag v1.2.0 && git push origin main v1.2.0`. Or, on GitHub, go to **Releases → Draft a new release**, type `v1.2.0` as a new tag on `main`, and click **Publish release**.
 
 The tag's **Build apps** run tests and builds both apps, then creates a GitHub Release with `PC-Parts-Inventory.exe` and `PC-Parts-Inventory-macOS.zip` attached. Every copy of the app offers the update the next time it checks.
 
