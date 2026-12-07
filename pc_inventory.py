@@ -8,6 +8,7 @@ Builds can also sync between computers through the companion server in server/ (
 
 import csv
 import json
+import os
 import queue
 import re
 import sqlite3
@@ -22,6 +23,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform == "win32"
+
+APP_VERSION = "1.1.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
+UPDATE_REPO = "kos188/pc-parts-inventory"
 
 
 def _data_dir():
@@ -681,14 +686,286 @@ class SyncClient:
                 self._pull(db, uid)
 
 
+# --------------------------------------------------------------------------- updates
+
+class UpdateError(Exception):
+    pass
+
+
+def _version_tuple(text):
+    nums = re.findall(r"\d+", str(text))
+    return tuple(int(n) for n in nums[:3]) + (0,) * (3 - len(nums[:3]))
+
+
+def _http_get(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": f"PC-Parts-Inventory/{APP_VERSION}",
+                                               "Accept": "application/vnd.github+json"})
+    return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
+
+
+def check_for_update():
+    """The newest release on GitHub as a dict, or None if this copy is up to date."""
+    url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+    try:
+        with _http_get(url, timeout=10) as r:
+            rel = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise UpdateError("No releases were found. (The GitHub repository has to be public, "
+                              "and have at least one release.)") from e
+        raise UpdateError(f"GitHub answered with error {e.code}.") from e
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise UpdateError(f"Couldn't reach GitHub ({getattr(e, 'reason', e)}).") from e
+    if _version_tuple(rel.get("tag_name")) <= _version_tuple(APP_VERSION):
+        return None
+    if IS_WIN:
+        want = lambda n: n.lower().endswith(".exe")
+    elif IS_MAC:
+        want = lambda n: "macos" in n.lower() and n.lower().endswith(".zip")
+    else:
+        want = lambda n: False
+    asset = next((a for a in rel.get("assets") or [] if want(a.get("name", ""))), None)
+    return {"version": str(rel.get("tag_name", "")).lstrip("v"), "notes": rel.get("body") or "",
+            "page": rel.get("html_url") or f"https://github.com/{UPDATE_REPO}/releases",
+            "url": asset and asset.get("browser_download_url"), "size": asset and asset.get("size")}
+
+
+def can_self_update():
+    """Only the packaged app can replace itself; running from source, use git pull instead."""
+    return bool(getattr(sys, "frozen", False)) and (IS_WIN or IS_MAC)
+
+
+def download_update(info, progress=None):
+    """Download the new build next to the app. Returns the path of the downloaded file."""
+    import tempfile
+    target_dir = Path(sys.executable).resolve().parent if IS_WIN else Path(tempfile.mkdtemp(prefix="pcpi-update-"))
+    dest = target_dir / ("PC-Parts-Inventory.update" if IS_WIN else "update.zip")
+    try:
+        with _http_get(info["url"], timeout=30) as r, open(dest, "wb") as f:
+            total = int(r.headers.get("Content-Length") or info.get("size") or 0)
+            done = 0
+            while chunk := r.read(256 * 1024):
+                f.write(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(done, total)
+    except PermissionError as e:
+        raise UpdateError(f"Can't write to {target_dir}. Move the app to a folder you can write to.") from e
+    except (urllib.error.URLError, OSError) as e:
+        dest.unlink(missing_ok=True)
+        raise UpdateError(f"The download failed ({getattr(e, 'reason', e)}).") from e
+    if total and dest.stat().st_size != total:
+        dest.unlink(missing_ok=True)
+        raise UpdateError("The download was incomplete. Please try again.")
+    return dest
+
+
+def install_update(downloaded):
+    """Start a helper that swaps in the new version once this app has quit, then reopens it.
+    The caller must quit the app straight after."""
+    import subprocess
+    import tempfile
+    pid = os.getpid()
+    if IS_WIN:
+        exe = Path(sys.executable).resolve()
+        bat = Path(tempfile.gettempdir()) / f"pcpi-update-{pid}.bat"
+        bat.write_text(
+            "@echo off\r\n"
+            "chcp 65001 >nul\r\n"
+            "set tries=0\r\n"
+            ":wait\r\n"
+            "timeout /t 1 /nobreak >nul\r\n"
+            f'move /y "{downloaded}" "{exe}" >nul 2>&1 && goto done\r\n'
+            "set /a tries+=1\r\n"
+            "if %tries% lss 60 goto wait\r\n"
+            "exit /b 1\r\n"
+            ":done\r\n"
+            f'start "" "{exe}"\r\n'
+            'del "%~f0"\r\n', encoding="utf-8")
+        subprocess.Popen(["cmd.exe", "/c", str(bat)], creationflags=0x08000000,  # CREATE_NO_WINDOW
+                         close_fds=True)
+    elif IS_MAC:
+        app = Path(sys.executable).resolve().parents[2]  # …/PC Parts Inventory.app
+        if app.suffix != ".app":
+            raise UpdateError("Couldn't find the app bundle to replace.")
+        if not os.access(app.parent, os.W_OK):
+            raise UpdateError(f"Can't write to {app.parent}. Update by downloading the new version instead.")
+        unpack = downloaded.parent / "unpacked"
+        subprocess.run(["ditto", "-x", "-k", str(downloaded), str(unpack)], check=True)
+        new_app = next(unpack.glob("*.app"), None)
+        if new_app is None:
+            raise UpdateError("The download didn't contain the app.")
+        script = downloaded.parent / "install.sh"
+        q = lambda p: "'" + str(p).replace("'", "'\\''") + "'"
+        script.write_text(
+            "#!/bin/sh\n"
+            f"while kill -0 {pid} 2>/dev/null; do sleep 0.5; done\n"
+            f"rm -rf {q(str(app) + '.old')}\n"
+            f"mv {q(app)} {q(str(app) + '.old')} || exit 1\n"
+            f"if mv {q(new_app)} {q(app)}; then rm -rf {q(str(app) + '.old')}; "
+            f"else mv {q(str(app) + '.old')} {q(app)}; fi\n"
+            f"xattr -dr com.apple.quarantine {q(app)} 2>/dev/null\n"
+            f"open {q(app)}\n"
+            f"rm -rf {q(downloaded.parent)}\n")
+        subprocess.Popen(["/bin/sh", str(script)], start_new_session=True, close_fds=True)
+    else:
+        raise UpdateError("Automatic updates only work in the packaged Windows and macOS apps.")
+
+
+# --------------------------------------------------------------------------- themes
+
+# Colours that ttk themes don't cover (hint text, status colours, plain text boxes).
+PALETTES = {
+    "light": {"muted": "#666666", "ok": "#2e7d32", "warn": "#b06000", "error": "#b00020", "faded": "#888888",
+              "text_bg": "#ffffff", "text_fg": "#1c1c1c", "border": "#c8c8c8", "accent": "#005fb8",
+              "select_bg": "#cce4f7", "select_fg": "#1c1c1c"},
+    "dark": {"muted": "#a8a8a8", "ok": "#6ccb5f", "warn": "#f2a65a", "error": "#ff7b7b", "faded": "#8a8a8a",
+             "text_bg": "#2b2b2b", "text_fg": "#f0f0f0", "border": "#3d3d3d", "accent": "#57c8ff",
+             "select_bg": "#264f78", "select_fg": "#ffffff"},
+}
+THEME = {"mode": "light"}  # the theme in use right now ("light" or "dark")
+
+
+def C(key):
+    """A colour for the current theme."""
+    return PALETTES[THEME["mode"]][key]
+
+
+def system_prefers_dark():
+    try:
+        if sys.platform == "win32":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+                return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+        if IS_MAC:
+            import subprocess
+            out = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
+                                 capture_output=True, text=True, timeout=3).stdout
+            return "dark" in out.lower()
+    except Exception:  # can't tell: assume light
+        pass
+    return False
+
+
+def style_titlebar(win):
+    """Windows 10/11: make the window's title bar match the theme (it's drawn by Windows, not Tk)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        value = ctypes.c_int(1 if THEME["mode"] == "dark" else 0)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (newer / older Windows 10 builds)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value),
+                                                          ctypes.sizeof(value)) == 0:
+                break
+        # Nudge Windows to repaint the title bar now.
+        win.wm_attributes("-alpha", 0.99)
+        win.wm_attributes("-alpha", 1.0)
+    except (AttributeError, OSError, tk.TclError):
+        pass
+
+
+def style_text(widget):
+    """tk.Text isn't a themed widget: colour it to match by hand."""
+    widget.config(background=C("text_bg"), foreground=C("text_fg"), insertbackground=C("text_fg"),
+                  selectbackground=C("select_bg"), selectforeground=C("select_fg"),
+                  relief="flat", borderwidth=0, highlightthickness=1,
+                  highlightbackground=C("border"), highlightcolor=C("accent"), padx=6, pady=4)
+
+
+def make_text(parent, **kw):
+    t = tk.Text(parent, **kw)
+    style_text(t)
+    return t
+
+
 # --------------------------------------------------------------------------- shared widgets
 
-def make_tree(parent, columns, sort_cb=None):
+def _tree_font(style_name, fallback):
+    from tkinter import font as tkfont
+    spec = ttk.Style().lookup(style_name, "font") or fallback
+    try:
+        return tkfont.nametofont(spec)
+    except tk.TclError:
+        return tkfont.Font(font=spec)
+
+
+def fit_column(tree, col, max_width=700):
+    """Size a column to its widest value (like double-clicking a column edge in Excel)."""
+    body, head = _tree_font("Treeview", "TkDefaultFont"), _tree_font("Treeview.Heading", "TkHeadingFont")
+    idx = list(tree["columns"]).index(col)
+    width = head.measure(tree.heading(col, "text")) + 28
+    for iid in tree.get_children():
+        values = tree.item(iid, "values")
+        if idx < len(values):
+            width = max(width, body.measure(str(values[idx])) + 24)
+    tree.column(col, width=min(width, max_width))
+
+
+def fit_all_columns(tree):
+    for col in tree["columns"]:
+        fit_column(tree, col)
+
+
+def _column_at_edge(tree, x):
+    """The column whose right edge is at x (the drag handle between two headings), or None."""
+    cols = list(tree["displaycolumns"])
+    if cols == ["#all"]:
+        cols = list(tree["columns"])
+    widths = [tree.column(c, "width") for c in cols]
+    edge = -tree.xview()[0] * sum(widths)
+    for c, w in zip(cols, widths):
+        edge += w
+        if abs(x - edge) <= 6:
+            return c
+    return None
+
+
+def _tree_double_click(event):
+    """Runs before a table's own double-click (e.g. "edit part"): handles the header row instead."""
+    tree = event.widget
+    region = tree.identify_region(event.x, event.y)
+    if region == "separator" or (region == "heading" and _column_at_edge(tree, event.x)):
+        col = _column_at_edge(tree, event.x)
+        if col:
+            fit_column(tree, col)
+            tree.event_generate("<<ColumnsResized>>")
+        return "break"
+    if region in ("heading", "nothing"):
+        return "break"  # don't open the selected part when double-clicking a header or empty space
+    return None
+
+
+def make_tree(parent, columns, sort_cb=None, layout=None):
+    """A table. layout=(db, settings_key) remembers column widths between runs."""
     frame = ttk.Frame(parent)
     tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings", selectmode="extended")
+    saved = {}
+    if layout:
+        try:
+            saved = json.loads(layout[0].setting(layout[1], "{}"))
+        except ValueError:
+            pass
+    tree.saved_layout = bool(saved)
     for key, label, width, anchor in columns:
         tree.heading(key, text=label, command=(lambda k=key: sort_cb(k)) if sort_cb else "")
-        tree.column(key, width=width, anchor=anchor, stretch=key == "name")
+        # No stretching: columns keep the width you give them, and the table scrolls sideways
+        # when they're wider than the window (otherwise Tk won't let a column grow past the window).
+        tree.column(key, width=_to_int(saved.get(key), width) or width, minwidth=30, anchor=anchor, stretch=False)
+    tree.bindtags(("TreeHeaderClicks", *tree.bindtags()))
+    tree.bind_class("TreeHeaderClicks", "<Double-1>", _tree_double_click)
+    if layout:
+        def remember(event=None):
+            widths = {c: tree.column(c, "width") for c in tree["columns"]}
+            layout[0].set_setting(layout[1], json.dumps(widths))
+            tree.saved_layout = True
+        tree.bind("<ButtonRelease-1>",
+                  lambda e: remember() if tree.identify_region(e.x, e.y) in ("separator", "heading") else None,
+                  add="+")
+        tree.bind("<<ColumnsResized>>", remember, add="+")
     ys = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
     xs = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
     tree.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
@@ -739,6 +1016,7 @@ class Dialog(tk.Toplevel):
         self.body = ttk.Frame(self, padding=12)
         self.body.pack(fill="both", expand=True)
         self.bind("<Escape>", lambda e: self.destroy())
+        style_titlebar(self)
 
     def run(self, focus=None):
         (focus or self).focus_set()
@@ -791,10 +1069,10 @@ class PartDialog(Dialog):
         field("Warranty until", "warranty_until", 6, 0)
 
         ttk.Label(body, text="Specs").grid(row=7, column=0, sticky="nw", pady=3)
-        self.specs = tk.Text(body, height=7, width=60, wrap="word")
+        self.specs = make_text(body, height=7, width=60, wrap="word")
         self.specs.grid(row=7, column=1, columnspan=3, sticky="nsew", pady=3)
         ttk.Label(body, text="Notes").grid(row=8, column=0, sticky="nw", pady=3)
-        self.notes = tk.Text(body, height=4, width=60, wrap="word")
+        self.notes = make_text(body, height=4, width=60, wrap="word")
         self.notes.grid(row=8, column=1, columnspan=3, sticky="nsew", pady=3)
         body.rowconfigure(7, weight=1)
         body.rowconfigure(8, weight=1)
@@ -867,12 +1145,12 @@ class BuildInfoDialog(Dialog):
         self.desc = tk.StringVar(value=initial.get("description", ""))
         ttk.Entry(body, textvariable=self.desc).grid(row=1, column=1, sticky="ew", pady=3)
         ttk.Label(body, text="Notes").grid(row=2, column=0, sticky="nw", pady=3)
-        self.notes = tk.Text(body, height=6, width=50, wrap="word")
+        self.notes = make_text(body, height=6, width=50, wrap="word")
         self.notes.grid(row=2, column=1, sticky="nsew", pady=3)
         self.notes.insert("1.0", initial.get("notes", ""))
         body.rowconfigure(2, weight=1)
         ttk.Label(body, text="e.g. \"Main gaming rig\", \"Living-room HTPC\", \"Kid's first PC\"",
-                  foreground="#666").grid(row=3, column=1, sticky="w")
+                  foreground=C("muted")).grid(row=3, column=1, sticky="w")
         buttons = ttk.Frame(body)
         buttons.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
@@ -906,7 +1184,7 @@ class SyncSettingsDialog(Dialog):
         url_entry = ttk.Entry(body, textvariable=self.url, width=44)
         url_entry.grid(row=1, column=1, sticky="ew", pady=3)
         ttk.Label(body, text="e.g. http://192.168.1.20:8765 or http://tower:8765",
-                  foreground="#666").grid(row=2, column=1, sticky="w")
+                  foreground=C("muted")).grid(row=2, column=1, sticky="w")
         ttk.Label(body, text="Sync token").grid(row=3, column=0, sticky="w", pady=3)
         self.token = tk.StringVar(value=db.setting("sync_token"))
         self.token_entry = ttk.Entry(body, textvariable=self.token, show="•")
@@ -919,7 +1197,7 @@ class SyncSettingsDialog(Dialog):
         ttk.Checkbutton(body, text="Sync automatically (at start-up, after changes and every minute)",
                         variable=self.enabled).grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self.msg = ttk.Label(body, text="Only builds and the parts in them sync. Spare parts stay on "
-                                        "each computer.", foreground="#666", wraplength=440, justify="left")
+                                        "each computer.", foreground=C("muted"), wraplength=440, justify="left")
         self.msg.grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
         buttons = ttk.Frame(body)
         buttons.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(12, 0))
@@ -930,13 +1208,13 @@ class SyncSettingsDialog(Dialog):
         self.run(url_entry)
 
     def test(self):
-        self.msg.config(text="Connecting…", foreground="#666")
+        self.msg.config(text="Connecting…", foreground=C("muted"))
         self.update_idletasks()
         try:
             n = SyncClient(self.app.db.path, self.url.get(), self.token.get(), timeout=6).check()
         except SyncError as e:
-            return self.msg.config(text=f"✗ {e}", foreground="#b00020")
-        self.msg.config(text=f"✓ Connected. The server has {n} build(s).", foreground="#2e7d32")
+            return self.msg.config(text=f"✗ {e}", foreground=C("error"))
+        self.msg.config(text=f"✓ Connected. The server has {n} build(s).", foreground=C("ok"))
 
     def on_save(self):
         url = self.url.get().strip()
@@ -945,6 +1223,88 @@ class SyncSettingsDialog(Dialog):
         self.result = {"sync_url": url, "sync_token": self.token.get().strip(),
                        "sync_enabled": "1" if self.enabled.get() else "0"}
         self.destroy()
+
+
+class UpdateDialog(Dialog):
+    """Shows a new release and installs it."""
+
+    def __init__(self, app, info):
+        super().__init__(app, "Update Available")
+        self.app, self.info = app, info
+        body = self.body
+        ttk.Label(body, text=f"Version {info['version']} is available", font=("Segoe UI", 14, "bold")
+                  ).pack(anchor="w")
+        ttk.Label(body, text=f"You have version {APP_VERSION}.", foreground=C("muted")).pack(anchor="w")
+        if info["notes"].strip():
+            ttk.Label(body, text="What's new").pack(anchor="w", pady=(10, 2))
+            notes = make_text(body, height=10, width=64, wrap="word", font=("Segoe UI", 10))
+            notes.insert("1.0", info["notes"].strip())
+            notes.config(state="disabled")
+            notes.pack(fill="both", expand=True)
+        self.msg = ttk.Label(body, text="Your inventory and settings are kept. The app restarts when it's done.",
+                             foreground=C("muted"), wraplength=460, justify="left")
+        self.msg.pack(anchor="w", pady=(10, 0))
+        self.bar = ttk.Progressbar(body, maximum=100)
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="Skip This Version", command=self.skip).pack(side="left")
+        ttk.Button(buttons, text="Later", command=self.destroy).pack(side="right")
+        auto = can_self_update() and info["url"]
+        self.go = ttk.Button(buttons, text="Update Now" if auto else "Open Download Page",
+                             command=self.update_now if auto else self.open_page,
+                             style="Accent.TButton" if app.sv_ttk else "TButton")
+        self.go.pack(side="right", padx=6)
+        self.events = queue.Queue()
+        self.run(self.go)
+
+    def skip(self):
+        self.app.db.set_setting("update_skip", self.info["version"])
+        self.destroy()
+
+    def open_page(self):
+        import webbrowser
+        webbrowser.open(self.info["page"])
+        self.destroy()
+
+    def update_now(self):
+        self.go.config(state="disabled")
+        self.bar.pack(fill="x", pady=(8, 0), before=self.msg)
+        self.msg.config(text="Downloading…", foreground=C("muted"))
+
+        def work():
+            try:
+                path = download_update(self.info, lambda d, t: self.events.put(("progress", d, t)))
+                self.events.put(("done", path, None))
+            except UpdateError as e:
+                self.events.put(("error", str(e), None))
+        threading.Thread(target=work, daemon=True).start()
+        self.after(100, self.poll)
+
+    def poll(self):
+        try:
+            while True:
+                kind, a, b = self.events.get_nowait()
+                if kind == "progress":
+                    self.bar.config(value=100 * a / b if b else 0)
+                    self.msg.config(text=f"Downloading… {a / 1e6:.1f} MB" + (f" of {b / 1e6:.1f} MB" if b else ""))
+                elif kind == "error":
+                    self.msg.config(text=f"✗ {a}", foreground=C("error"))
+                    self.go.config(state="normal")
+                    return
+                else:
+                    self.msg.config(text="Installing… the app will reopen in a moment.")
+                    self.update_idletasks()
+                    try:
+                        install_update(a)
+                    except Exception as e:  # anything goes wrong: stay open, show why
+                        self.msg.config(text=f"✗ {e}", foreground=C("error"))
+                        self.go.config(state="normal")
+                        return
+                    self.app.quit_for_update()
+                    return
+        except queue.Empty:
+            pass
+        self.after(100, self.poll)
 
 
 class PartPicker(Dialog):
@@ -962,7 +1322,7 @@ class PartPicker(Dialog):
         entry = ttk.Entry(top, textvariable=self.search, width=30)
         entry.pack(side="left", padx=6)
         ttk.Label(top, text="Showing parts that aren't in a build. Ctrl/Shift-click to pick several.",
-                  foreground="#666").pack(side="left", padx=8)
+                  foreground=C("muted")).pack(side="left", padx=8)
         frame, self.tree = make_tree(self.body, BUILD_COLUMNS[:6])
         frame.pack(fill="both", expand=True)
         self.tree.bind("<Double-1>", lambda e: self.on_ok())
@@ -971,6 +1331,7 @@ class PartPicker(Dialog):
         ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
         ttk.Button(buttons, text="Add Selected", command=self.on_ok).pack(side="right", padx=6)
         self.reload()
+        fit_all_columns(self.tree)
         self.run(entry)
 
     def reload(self):
@@ -989,7 +1350,7 @@ class PartPicker(Dialog):
 class BuildListView(ttk.Frame):
     """Shared layout for a build page: header, summary, and a parts table."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, db=None):
         super().__init__(parent, padding=12)
         self.title_lbl = ttk.Label(self, font=("Segoe UI", 16, "bold"))
         self.title_lbl.pack(anchor="w")
@@ -997,11 +1358,10 @@ class BuildListView(ttk.Frame):
         self.desc_lbl.pack(anchor="w", fill="x")
         self.check_lbl = ttk.Label(self)
         self.check_lbl.pack(anchor="w", pady=(4, 6))
-        frame, self.tree = make_tree(self, BUILD_COLUMNS)
+        frame, self.tree = make_tree(self, BUILD_COLUMNS, layout=(db, "columns_build") if db else None)
         frame.pack(fill="both", expand=True)
         self.total_lbl = ttk.Label(self, font=("Segoe UI", 11, "bold"))
         self.total_lbl.pack(anchor="e", pady=(6, 0))
-        self.tree.tag_configure("faulty", foreground="#b00020")
 
     def show(self, name, description, notes, rows, ids=None):
         self.title_lbl.config(text=name)
@@ -1009,6 +1369,7 @@ class BuildListView(ttk.Frame):
         if notes:
             text += ("\n\n" if text else "") + notes
         self.desc_lbl.config(text=text)
+        self.tree.tag_configure("faulty", foreground=C("error"))
         self.tree.delete(*self.tree.get_children())
         for i, r in enumerate(rows):
             tags = ("faulty",) if r["condition"] == "Faulty" or r["status"] == "RMA" else ()
@@ -1016,13 +1377,15 @@ class BuildListView(ttk.Frame):
                              values=part_values(r, BUILD_COLUMNS), tags=tags)
         units, total, missing = build_summary(rows)
         if not rows:
-            self.check_lbl.config(text="This build has no parts yet.", foreground="#666")
+            self.check_lbl.config(text="This build has no parts yet.", foreground=C("muted"))
         elif missing:
-            self.check_lbl.config(text="Missing core parts: " + ", ".join(missing), foreground="#b06000")
+            self.check_lbl.config(text="Missing core parts: " + ", ".join(missing), foreground=C("warn"))
         else:
             self.check_lbl.config(text="✓ Has all the core parts (CPU, motherboard, RAM, storage, PSU, case)",
-                                  foreground="#2e7d32")
+                                  foreground=C("ok"))
         self.total_lbl.config(text=f"{len(rows)} line(s)  •  {units} item(s)  •  Total spent: {money(total)}")
+        if not self.tree.saved_layout:  # until you size the columns yourself, fit them to the parts
+            fit_all_columns(self.tree)
 
 
 class BuildWindow(tk.Toplevel):
@@ -1032,6 +1395,7 @@ class BuildWindow(tk.Toplevel):
         super().__init__(app)
         self.app, self.db, self.build_id = app, app.db, build_id
         self.geometry("920x580")
+        style_titlebar(self)
 
         bar = ttk.Frame(self, padding=(12, 8, 12, 0))
         bar.pack(fill="x")
@@ -1042,7 +1406,7 @@ class BuildWindow(tk.Toplevel):
         ttk.Button(bar, text="Save Build File…", command=self.export).pack(side="right", padx=4)
         ttk.Button(bar, text="Rename / Notes…", command=self.edit_info).pack(side="right")
 
-        self.view = BuildListView(self)
+        self.view = BuildListView(self, app.db)
         self.view.pack(fill="both", expand=True)
         self.view.tree.bind("<Double-1>", lambda e: self.edit_part())
         self.view.tree.bind("<Delete>", lambda e: self.remove_parts())
@@ -1112,11 +1476,12 @@ class BuildFileViewer(tk.Toplevel):
         self.app, self.data = app, data
         self.title(f"Build file – {Path(path).name}")
         self.geometry("920x560")
+        style_titlebar(self)
         bar = ttk.Frame(self, padding=(12, 8, 12, 0))
         bar.pack(fill="x")
         exported = str(data.get("exported", ""))[:10]
         ttk.Label(bar, text=f"Opened from file: {Path(path).name}" + (f"   (saved {exported})" if exported else ""),
-                  foreground="#666").pack(side="left")
+                  foreground=C("muted")).pack(side="left")
         ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="Import into My Inventory", command=self.import_it).pack(side="right", padx=4)
         view = BuildListView(self)
@@ -1154,13 +1519,16 @@ class App(tk.Tk):
         db.on_change = lambda: self.sync_soon(3000)
 
         try:
-            import sv_ttk  # Windows 11 "Sun Valley" look; pip install sv-ttk
-            sv_ttk.set_theme("light")
-        except ImportError:  # still runs as a plain script without it, just older-looking
+            import sv_ttk  # Windows 11 "Sun Valley" look with light and dark modes; pip install sv-ttk
+            self.sv_ttk = sv_ttk
+        except ImportError:  # still runs as a plain script without it, just older-looking and light only
+            self.sv_ttk = None
             style = ttk.Style(self)
             if "vista" in style.theme_names():
                 style.theme_use("vista")
             style.configure("Treeview", rowheight=24)
+        self.theme_var = tk.StringVar(value=db.setting("theme", "system"))
+        self._set_theme_mode()
 
         self.search_var = tk.StringVar()
         self.cat_var = tk.StringVar(value="All")
@@ -1185,9 +1553,13 @@ class App(tk.Tk):
         bind_shortcut(self, "f", lambda: self.search_entry.focus_set())
         self.search_var.trace_add("write", lambda *_: self.refresh())
         self.bind("<F5>", lambda e: self.sync_now())
-        self.data_changed()
-        self.update_sync_label()
+        self.apply_theme()  # also loads the data
+        if not self.tree.saved_layout:
+            fit_all_columns(self.tree)
         self.after(200, self._poll_sync)
+        self.after(10_000, self._follow_system_theme)
+        self.update_results = queue.Queue()
+        self.after(4000, self._auto_update_check)
         if self.sync_enabled():
             self.sync_soon(500)
         self.after(60_000, self._sync_timer)
@@ -1226,6 +1598,14 @@ class App(tk.Tk):
 
         m = tk.Menu(menubar, tearoff=0)
         m.add_command(label="How to Use…", command=self.show_help)
+        m.add_separator()
+        m.add_command(label="Check for Updates…", command=lambda: self.check_updates(manual=True))
+        self.auto_update_var = tk.BooleanVar(value=self.db.setting("update_check", "1") == "1")
+        m.add_checkbutton(label="Check for Updates Automatically", variable=self.auto_update_var,
+                          command=lambda: self.db.set_setting("update_check",
+                                                              "1" if self.auto_update_var.get() else "0"))
+        m.add_separator()
+        m.add_command(label="About PC Parts Inventory", command=self.show_about)
         menubar.add_cascade(label="Help", menu=m)
         self.config(menu=menubar)
         self._fill_builds_menu()
@@ -1261,6 +1641,47 @@ class App(tk.Tk):
                                   command=self.refresh)
         m.add_separator()
         m.add_command(label="Clear All Filters", command=self.clear_filters)
+        m.add_command(label="Fit Columns to Contents", command=self.fit_columns)
+        m.add_separator()
+        theme = tk.Menu(m, tearoff=0)
+        for label, value in [("Match System", "system"), ("Light", "light"), ("Dark", "dark")]:
+            theme.add_radiobutton(label=label, variable=self.theme_var, value=value, command=self.apply_theme,
+                                  state="normal" if self.sv_ttk else "disabled")
+        m.add_cascade(label="Appearance", menu=theme)
+
+    # ---- appearance
+    def _set_theme_mode(self):
+        pref = self.theme_var.get()
+        dark = system_prefers_dark() if pref == "system" else pref == "dark"
+        THEME["mode"] = "dark" if dark and self.sv_ttk else "light"
+        if self.sv_ttk:
+            self.sv_ttk.set_theme(THEME["mode"])
+
+    def apply_theme(self):
+        """Switch light/dark (View → Appearance) and recolour everything that's open."""
+        self.db.set_setting("theme", self.theme_var.get())
+        self._set_theme_mode()
+        self.tree.tag_configure("faulty", foreground=C("error"))
+        self.tree.tag_configure("gone", foreground=C("faded"))
+        self.detail.config(background=ttk.Style().lookup("Treeview", "background") or C("text_bg"),
+                           foreground=C("text_fg"), selectbackground=C("select_bg"),
+                           selectforeground=C("select_fg"))
+        for w in [self, *self.winfo_children()]:
+            if isinstance(w, tk.Toplevel) or w is self:
+                style_titlebar(w)
+        self.data_changed()
+        self.update_sync_label()
+
+    def _follow_system_theme(self):
+        if self.theme_var.get() == "system" and self.sv_ttk:
+            want = "dark" if system_prefers_dark() else "light"
+            if want != THEME["mode"]:
+                self.apply_theme()
+        self.after(10_000, self._follow_system_theme)
+
+    def fit_columns(self):
+        fit_all_columns(self.tree)
+        self.tree.event_generate("<<ColumnsResized>>")
 
     # ---- layout
     def _build_toolbar(self):
@@ -1295,11 +1716,8 @@ class App(tk.Tk):
     def _build_table(self):
         self.paned = ttk.PanedWindow(self, orient="horizontal")
         self.paned.pack(fill="both", expand=True, padx=10)
-        frame, self.tree = make_tree(self.paned, MAIN_COLUMNS, self.sort_by)
+        frame, self.tree = make_tree(self.paned, MAIN_COLUMNS, self.sort_by, (self.db, "columns_main"))
         self.paned.add(frame, weight=4)
-
-        self.tree.tag_configure("faulty", foreground="#b00020")
-        self.tree.tag_configure("gone", foreground="#888888")
         self.tree.bind("<Double-1>", lambda e: self.edit_part())
         self.tree.bind("<Return>", lambda e: self.edit_part())
         self.tree.bind("<Delete>", lambda e: self.delete_parts())
@@ -1312,7 +1730,6 @@ class App(tk.Tk):
         self.detail_build_btn = ttk.Button(frame, text="Open Build Page")
         self.detail_build_btn.pack(side="bottom", fill="x", pady=(6, 0))
         self.detail = tk.Text(frame, width=34, wrap="word", state="disabled", relief="flat",
-                              background=ttk.Style().lookup("TLabelframe", "background") or self.cget("background"),
                               highlightthickness=0, borderwidth=0, font=("Segoe UI", 10))
         self.detail.pack(fill="both", expand=True)
         self.detail.tag_configure("h", font=("Segoe UI", 12, "bold"))
@@ -1627,17 +2044,64 @@ class App(tk.Tk):
 
     def update_sync_label(self):
         if not self.db.setting("sync_url"):
-            text, color = "Sync: not set up", "#888888"
+            text, color = "Sync: not set up", C("faded")
         elif self.db.setting("sync_error"):
-            text, color = "⚠ Sync failed – click for details", "#b00020"
+            text, color = "⚠ Sync failed – click for details", C("error")
         elif self.db.setting("sync_last"):
             pending = " (changes waiting)" if self.db.has_unsynced() else ""
-            text, color = f"✓ Synced {self.db.setting('sync_last')}{pending}", "#2e7d32"
+            text, color = f"✓ Synced {self.db.setting('sync_last')}{pending}", C("ok")
         else:
-            text, color = "Sync: click to sync now", "#888888"
+            text, color = "Sync: click to sync now", C("faded")
         if not self.sync_enabled() and self.db.setting("sync_url"):
             text += "  (auto-sync off)"
         self.sync_label.config(text=text, foreground=color)
+
+    # ---- updates
+    def _auto_update_check(self):
+        """Once a day, quietly look for a new release (Help → Check for Updates Automatically)."""
+        if self.db.setting("update_check", "1") == "1":
+            try:
+                last = datetime.fromisoformat(self.db.setting("update_last_check", "2000-01-01T00:00:00"))
+            except ValueError:
+                last = datetime(2000, 1, 1)
+            if (datetime.now() - last).total_seconds() > 20 * 3600:
+                self.check_updates(manual=False)
+        self.after(6 * 3600 * 1000, self._auto_update_check)
+
+    def check_updates(self, manual=True):
+        def work():
+            try:
+                self.update_results.put(("ok", check_for_update(), manual))
+            except UpdateError as e:
+                self.update_results.put(("error", str(e), manual))
+        threading.Thread(target=work, daemon=True).start()
+        if manual:
+            self.config(cursor="watch")
+        self.after(200, self._poll_update)
+
+    def _poll_update(self):
+        try:
+            kind, value, manual = self.update_results.get_nowait()
+        except queue.Empty:
+            return self.after(200, self._poll_update)
+        self.config(cursor="")
+        if kind == "error":
+            if manual:
+                messagebox.showerror("Check for Updates", value)
+            return
+        self.db.set_setting("update_last_check", datetime.now().isoformat(timespec="seconds"))
+        if value is None:
+            if manual:
+                messagebox.showinfo("Check for Updates", f"You have the newest version ({APP_VERSION}).")
+        elif manual or value["version"] != self.db.setting("update_skip"):
+            UpdateDialog(self, value)
+
+    def quit_for_update(self):
+        self.destroy()
+
+    def show_about(self):
+        messagebox.showinfo("About", f"PC Parts Inventory {APP_VERSION}\n\n"
+                                     f"github.com/{UPDATE_REPO}\n\nData file:\n{self.db.path}")
 
     # ---- CSV
     def export_csv(self):
@@ -1675,7 +2139,11 @@ class App(tk.Tk):
             "• Run the sync server (in the server folder; Docker or Unraid), then File → Sync Settings "
             "on each computer and enter its address and token.\n"
             "• Builds and the parts in them then stay the same everywhere. Spare parts stay on each "
-            "computer. F5 or clicking the sync status syncs right away."))
+            "computer. F5 or clicking the sync status syncs right away.\n\n"
+            "Tables\n"
+            "• Drag a column's edge to resize it; double-click the edge to fit it to its contents. "
+            "View → Fit Columns to Contents does every column.\n"
+            "• View → Appearance: light, dark, or match your system."))
 
 
 if __name__ == "__main__":

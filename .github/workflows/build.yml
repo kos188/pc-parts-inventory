@@ -1,7 +1,10 @@
-# Tests, then builds the Windows exe, the macOS app and the sync server's Docker image on GitHub's machines.
-# Runs on every push (or Actions -> "Build apps" -> Run workflow).
-# Download the apps from the run's "Artifacts" section. The Docker image is published (from main and tags)
-# as ghcr.io/kos188/pc-parts-inventory-sync.
+# Tests, then builds the Windows exe and the macOS app on GitHub's machines.
+# Runs on every push (or Actions -> "Build apps" -> Run workflow); download the apps from the run's "Artifacts".
+#
+# To publish a new version (the apps' "Check for Updates" picks it up):
+#   1. set APP_VERSION in pc_inventory.py, e.g. "1.2.0", and commit
+#   2. git tag v1.2.0 && git push origin main v1.2.0
+# The tag run makes a GitHub Release with both apps attached.
 name: Build apps
 
 on:
@@ -17,6 +20,11 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m unittest discover -s tests -v
+      - name: Tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v=$(python -c "import ast,sys; t=ast.parse(open('pc_inventory.py').read()); print(next(n.value.value for n in t.body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'APP_VERSION'))")
+          test "v$v" = "${GITHUB_REF_NAME}" || { echo "Tag ${GITHUB_REF_NAME} doesn't match APP_VERSION $v"; exit 1; }
 
   windows:
     needs: test
@@ -47,33 +55,20 @@ jobs:
           name: PC-Parts-Inventory-macOS
           path: dist/PC-Parts-Inventory-macOS.zip
 
-  server-image:
-    needs: test
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+  release:
+    needs: [windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      packages: write
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/download-artifact@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/pc-parts-inventory-sync
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=ref,event=tag
-      - uses: docker/build-push-action@v6
-        with:
-          context: server
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "PC Parts Inventory $GITHUB_REF_NAME" \
+            --generate-notes dist/PC-Parts-Inventory.exe dist/PC-Parts-Inventory-macOS.zip

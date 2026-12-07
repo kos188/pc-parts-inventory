@@ -7,10 +7,16 @@ A desktop app for keeping track of your PC hardware and the builds it goes into.
 - Save a build as a `.pcbuild` file to share or archive it, and open other people's build files.
 - Import and export your parts as CSV.
 - **Sync builds between computers** (for example a desktop and a MacBook) through a small server you run in Docker or on Unraid.
+- Light and dark mode (**View → Appearance**). By default it follows your system setting.
+- Tables work like Excel: drag a column edge to resize it, or double-click the edge to fit the column to its contents. Widths are remembered.
+- **Built-in updates:** the app checks GitHub once a day, and **Help → Check for Updates** checks on demand. **Update Now** downloads the new version, swaps it in and restarts the app.
 
 ## Getting the app
 
-Every push runs **Actions → Build apps**. Download the result from that run's **Artifacts** section:
+Download the newest version from the [Releases page](https://github.com/kos188/pc-parts-inventory/releases/latest).
+After that, the app updates itself.
+
+Every push also runs **Actions → Build apps**, and you can download test builds from that run's **Artifacts** section:
 
 - `PC-Parts-Inventory-Windows`: a single portable `.exe`. It keeps `inventory.db` next to the exe.
 - `PC-Parts-Inventory-macOS`: a zipped `.app`. Data goes in `~/Library/Application Support/PC Parts Inventory`.
@@ -78,6 +84,19 @@ On each computer, open **File → Sync Settings…** and enter:
 - Tick **Sync automatically** and click **Test Connection**, then **Save**.
 
 To sync while away from home, reach the server over a VPN such as Tailscale or WireGuard, or put it behind an HTTPS reverse proxy. Don't open the port directly to the internet.
+
+### Updating the server
+
+The `Sync server image` workflow publishes a new `:latest` image only when something in `server/` changes, so app-only releases don't trigger it.
+Unraid compares the image on GitHub with the one it's running. On the **Docker** tab, click **Check for Updates**: the container then shows **update ready**, and **apply update** pulls the new image. Your data folder is kept.
+To update automatically, install the **Auto Update Applications** plugin from Community Applications and turn it on for this container.
+
+## Releasing a new version
+
+1. Set `APP_VERSION` in `pc_inventory.py`, for example `"1.2.0"`, and commit.
+2. Run `git tag v1.2.0 && git push origin main v1.2.0`.
+
+The tag's **Build apps** run tests and builds both apps, then creates a GitHub Release with `PC-Parts-Inventory.exe` and `PC-Parts-Inventory-macOS.zip` attached. Every copy of the app offers the update the next time it checks.
 
 ## Development
 
