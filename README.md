@@ -1,0 +1,88 @@
+# PC Parts Inventory
+
+A desktop app for keeping track of your PC hardware and the builds it goes into. It runs on Windows and macOS.
+
+- Track every part: category, brand, model, serial number, condition, status, location, price and warranty.
+- Group parts into **builds**. Each build page shows every part in it, the total cost, and which core parts are missing.
+- Save a build as a `.pcbuild` file to share or archive it, and open other people's build files.
+- Import and export your parts as CSV.
+- **Sync builds between computers** (for example a desktop and a MacBook) through a small server you run in Docker or on Unraid.
+
+## Getting the app
+
+Every push runs **Actions → Build apps**. Download the result from that run's **Artifacts** section:
+
+- `PC-Parts-Inventory-Windows`: a single portable `.exe`. It keeps `inventory.db` next to the exe.
+- `PC-Parts-Inventory-macOS`: a zipped `.app`. Data goes in `~/Library/Application Support/PC Parts Inventory`.
+  The app isn't signed, so the first time you open it, right-click it and choose **Open**.
+
+You can also run it from source: `pip install sv-ttk` (optional, for the Windows 11 look), then `python pc_inventory.py`.
+
+## Syncing builds between computers
+
+```
+ Desktop app ─┐
+              ├──►  sync server (Docker / Unraid)  ──►  /data/sync.db + /data/builds/*.pcbuild
+ MacBook app ─┘
+```
+
+**What syncs:** every build, including its name, description, notes and the parts in it, with all their details.
+Spare parts that aren't in a build stay on each computer.
+
+**How it behaves:**
+- Each app syncs when it starts, a few seconds after you change something, and every minute. Press **F5** or click the sync status in the bottom-right corner to sync right away.
+- If you change the same build on both computers before they sync, the most recent change wins.
+- If you delete a build on one computer, the other computers delete it too. Its parts stay in your inventory as spares, the same as when you delete a build locally.
+- If you take a part out of a build on one computer, it becomes a spare on the others.
+- If a computer is offline, its changes wait and are sent at the next successful sync.
+- If you already copied the same `inventory.db` to both computers, the first sync pairs up matching builds and parts by name rather than duplicating them.
+
+### 1. Run the server
+
+Choose a long random token first, for example `openssl rand -hex 24`.
+
+**Unraid**
+
+1. Go to **Docker → Add Container** and fill it in by hand, or copy
+   [`server/unraid/pc-parts-inventory-sync.xml`](server/unraid/pc-parts-inventory-sync.xml) to
+   `/boot/config/plugins/dockerMan/templates-user/my-pc-parts-sync.xml` on the flash drive and pick
+   **pc-parts-sync** from the template list.
+2. Use these settings:
+   - Repository: `ghcr.io/kos188/pc-parts-inventory-sync:latest`
+   - Port: `8765`
+   - Path: `/data` → `/mnt/user/appdata/pc-parts-sync`
+   - Variable: `SYNC_TOKEN` → your token
+   - `PUID` 99 and `PGID` 100 are the Unraid defaults.
+3. Click **Apply**. Open `http://<unraid-ip>:8765/` and log in with any username and your token as the password. You'll see your builds there once an app has synced.
+
+> The image is built and published by the **Build apps** workflow when you push to `main`. Because this repository is private, the image starts out private too. Either make it public (GitHub → your profile → **Packages** → `pc-parts-inventory-sync` → **Package settings** → **Change visibility**; the image contains only the server code, never your data), or run `docker login ghcr.io` on the Unraid box with a token that has `read:packages`.
+
+**Any machine with Docker**
+
+```bash
+cd server
+# edit SYNC_TOKEN in docker-compose.yml, then:
+docker compose up -d
+```
+
+**No Docker:** `SYNC_TOKEN=yourtoken python server/sync_server.py`. It uses only Python's standard library.
+
+The server keeps everything in its data folder: `sync.db` and a `builds/` folder with one `.pcbuild` file per build. You can browse those files over the Unraid share or open them in the app with **File → Open Build File**. To back up, copy the folder.
+
+### 2. Connect each app
+
+On each computer, open **File → Sync Settings…** and enter:
+
+- **Server address:** for example `http://192.168.1.20:8765` or `http://tower:8765`.
+- **Sync token:** the same token you gave the server.
+- Tick **Sync automatically** and click **Test Connection**, then **Save**.
+
+To sync while away from home, reach the server over a VPN such as Tailscale or WireGuard, or put it behind an HTTPS reverse proxy. Don't open the port directly to the internet.
+
+## Development
+
+```bash
+python -m unittest discover -s tests -v   # database, build files, two-computer sync and server tests
+```
+
+Server API: see the docstring at the top of [`server/sync_server.py`](server/sync_server.py).

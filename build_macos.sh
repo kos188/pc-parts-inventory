@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 python3 -m venv .buildenv
-.buildenv/bin/python -m pip install -q --upgrade pip pyinstaller sv-ttk
+.buildenv/bin/python -m pip install -q --upgrade pip pyinstaller sv-ttk certifi
 
 .buildenv/bin/pyinstaller --noconfirm --windowed --collect-data sv_ttk \
   --name "PC Parts Inventory" \

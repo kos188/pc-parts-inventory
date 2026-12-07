@@ -4,3 +4,4 @@ build/
 *.spec
 inventory.db
 __pycache__/
+server/data/

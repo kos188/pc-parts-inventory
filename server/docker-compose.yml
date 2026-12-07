@@ -1,0 +1,19 @@
+# docker compose up -d   (run from this folder)
+# Then in the app on each computer: File -> Sync Settings -> http://<this machine's IP>:8765 + the token below.
+services:
+  pc-parts-sync:
+    build: .
+    # or use the published image instead of building:
+    # image: ghcr.io/kos188/pc-parts-inventory-sync:latest
+    container_name: pc-parts-sync
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      # Pick a long random string, e.g. `openssl rand -hex 24`, and enter the same one in each app.
+      SYNC_TOKEN: "change-me"
+      # Set the user/group the files are written as (Unraid: 99:100 = nobody:users).
+      PUID: "99"
+      PGID: "100"
+    volumes:
+      - ./data:/data   # Unraid: /mnt/user/appdata/pc-parts-sync:/data

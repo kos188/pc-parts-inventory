@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>pc-parts-sync</Name>
+  <Repository>ghcr.io/kos188/pc-parts-inventory-sync:latest</Repository>
+  <Registry>https://github.com/kos188/pc-parts-inventory/pkgs/container/pc-parts-inventory-sync</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/kos188/pc-parts-inventory</Support>
+  <Project>https://github.com/kos188/pc-parts-inventory</Project>
+  <Overview>Sync server for the PC Parts Inventory desktop app. Keeps your PC builds (and the parts in them) the same on every computer running the app. Builds are also saved as .pcbuild files in the appdata folder. Web page: http://[IP]:[PORT:8765]/ (log in with any username and your token).</Overview>
+  <Category>Tools: Productivity:</Category>
+  <WebUI>http://[IP]:[PORT:8765]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/feathericons/feather/master/icons/cpu.svg</Icon>
+  <Config Name="Port" Target="8765" Default="8765" Mode="tcp" Description="Port the apps connect to." Type="Port" Display="always" Required="true" Mask="false">8765</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/pc-parts-sync" Mode="rw" Description="Database and .pcbuild files." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/pc-parts-sync</Config>
+  <Config Name="Sync token" Target="SYNC_TOKEN" Default="" Mode="" Description="Shared secret. Use a long random string and enter the same one in each app (File, Sync Settings)." Type="Variable" Display="always" Required="true" Mask="true"></Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User the files are written as (99 = nobody)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group the files are written as (100 = users)." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+</Container>

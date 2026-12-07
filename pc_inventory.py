@@ -3,15 +3,21 @@
 Run:  python pc_inventory.py
 Data is stored in inventory.db (SQLite). No third-party packages needed (tkinter + sqlite3).
 Builds can be saved to / opened from .pcbuild files (plain JSON) to share or archive a whole PC.
+Builds can also sync between computers through the companion server in server/ (File -> Sync Settings).
 """
 
 import csv
 import json
+import queue
 import re
 import sqlite3
 import sys
+import threading
 import tkinter as tk
-from datetime import date, datetime
+import urllib.error
+import urllib.request
+import uuid
+from datetime import date, datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -142,6 +148,10 @@ def clean_part(row):
     return data
 
 
+def new_uid():
+    return str(uuid.uuid4())
+
+
 def sync_status(status, build_id):
     """Putting a part in a build marks it Installed; taking it out puts it back In Stock."""
     if build_id and status == "In Stock":
@@ -158,7 +168,9 @@ class Inventory:
                    "LEFT JOIN builds b ON b.id = p.build_id")
 
     def __init__(self, path=DB_PATH):
-        self.conn = sqlite3.connect(path)
+        self.path = path
+        self.on_change = None  # called after local edits that need syncing
+        self.conn = sqlite3.connect(path, timeout=15)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(
             """CREATE TABLE IF NOT EXISTS parts (
@@ -186,17 +198,61 @@ class Inventory:
                 description TEXT DEFAULT '',
                 notes TEXT DEFAULT '',
                 created_at TEXT
-            );"""
+            );
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+            -- synced builds deleted here, waiting to be deleted on the server too
+            CREATE TABLE IF NOT EXISTS sync_deleted (uid TEXT PRIMARY KEY, rev INTEGER);"""
         )
-        # Upgrade databases made by the first version of the app.
-        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(parts)")}
-        if "build_id" not in cols:
-            self.conn.execute("ALTER TABLE parts ADD COLUMN build_id INTEGER")
+        # Upgrade databases made by older versions of the app.
+        def add_cols(table, cols):
+            have = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for name, decl in cols:
+                if name not in have:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        add_cols("parts", [("build_id", "INTEGER"), ("uid", "TEXT")])
+        # uid: same build/part on every computer; sync_rev: server revision last synced;
+        # dirty: count of local changes not yet sent to the server.
+        add_cols("builds", [("uid", "TEXT"), ("updated_at", "TEXT"), ("sync_rev", "INTEGER"),
+                            ("dirty", "INTEGER NOT NULL DEFAULT 1")])
+        for table in ("parts", "builds"):
+            for (rowid,) in self.conn.execute(f"SELECT id FROM {table} WHERE uid IS NULL").fetchall():
+                self.conn.execute(f"UPDATE {table} SET uid = ? WHERE id = ?", (new_uid(), rowid))
+        self.conn.execute("UPDATE builds SET updated_at = COALESCE(created_at, ?) WHERE updated_at IS NULL",
+                          (self._now(),))
+        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS builds_uid ON builds(uid)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS parts_uid ON parts(uid)")
         self.conn.commit()
+
+    # ---- settings
+    def setting(self, key, default=""):
+        r = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return r[0] if r else default
+
+    def set_setting(self, key, value):
+        self.conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, str(value)))
+        self.conn.commit()
+
+    # ---- change tracking for sync
+    def _touch(self, *build_ids):
+        """Mark builds as changed locally so the next sync sends them."""
+        ids = {i for i in build_ids if i}
+        for i in ids:
+            self.conn.execute("UPDATE builds SET dirty = dirty + 1, updated_at = ? WHERE id = ?",
+                              (self._utcnow(), i))
+        if ids and self.on_change:
+            self.on_change()
+
+    def has_unsynced(self):
+        return bool(self.conn.execute("SELECT 1 FROM builds WHERE dirty > 0 OR sync_rev IS NULL").fetchone()
+                    or self.conn.execute("SELECT 1 FROM sync_deleted").fetchone())
 
     @staticmethod
     def _now():
         return datetime.now().isoformat(timespec="seconds")
+
+    @staticmethod
+    def _utcnow():
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     # ---- parts
     def search(self, text="", category="All", status="All", build=F_ALL):
@@ -230,29 +286,39 @@ class Inventory:
         row["build_id"] = data.get("build_id") or None
         row["status"] = sync_status(row["status"], row["build_id"])
         row["updated_at"] = self._now()
+        old_build = None
         if part_id is None:
+            row["uid"] = new_uid()
             cols = ", ".join(row)
             marks = ", ".join("?" * len(row))
             cur = self.conn.execute(f"INSERT INTO parts ({cols}) VALUES ({marks})", list(row.values()))
             part_id = cur.lastrowid
         else:
+            old = self.get(part_id)
+            old_build = old["build_id"] if old else None
             sets = ", ".join(f"{k} = ?" for k in row)
             self.conn.execute(f"UPDATE parts SET {sets} WHERE id = ?", [*row.values(), part_id])
+        self._touch(old_build, row["build_id"])
         self.conn.commit()
         return part_id
 
     def delete(self, ids):
+        builds = [r["build_id"] for r in map(self.get, ids) if r]
         self.conn.executemany("DELETE FROM parts WHERE id = ?", [(i,) for i in ids])
+        self._touch(*builds)
         self.conn.commit()
 
     def assign(self, ids, build_id):
         """Put parts into a build (or take them out with build_id=None)."""
+        touched = {build_id}
         for i in ids:
             r = self.get(i)
             if r is None:
                 continue
+            touched.add(r["build_id"])
             self.conn.execute("UPDATE parts SET build_id = ?, status = ?, updated_at = ? WHERE id = ?",
                               (build_id, sync_status(r["status"], build_id), self._now(), i))
+        self._touch(*touched)
         self.conn.commit()
 
     def known_values(self, column):
@@ -271,6 +337,9 @@ class Inventory:
     def get_build(self, build_id):
         return self.conn.execute("SELECT * FROM builds WHERE id = ?", (build_id,)).fetchone()
 
+    def build_by_uid(self, uid):
+        return self.conn.execute("SELECT * FROM builds WHERE uid = ?", (uid,)).fetchone()
+
     def build_by_name(self, name):
         return self.conn.execute("SELECT * FROM builds WHERE name = ?", (name,)).fetchone()
 
@@ -281,21 +350,36 @@ class Inventory:
     def create_build(self, name, description="", notes=""):
         """Raises sqlite3.IntegrityError if the name is taken."""
         cur = self.conn.execute(
-            "INSERT INTO builds (name, description, notes, created_at) VALUES (?, ?, ?, ?)",
-            (name, description, notes, self._now()))
+            "INSERT INTO builds (name, description, notes, created_at, uid, updated_at, dirty) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1)",
+            (name, description, notes, self._now(), new_uid(), self._utcnow()))
+        self._touch(cur.lastrowid)
         self.conn.commit()
         return cur.lastrowid
 
     def update_build(self, build_id, name, description, notes):
         self.conn.execute("UPDATE builds SET name = ?, description = ?, notes = ? WHERE id = ?",
                           (name, description, notes, build_id))
+        self._touch(build_id)
         self.conn.commit()
 
-    def delete_build(self, build_id):
-        """Deletes the build only; its parts stay in the inventory, unassigned."""
+    def delete_build(self, build_id, sync=True):
+        """Deletes the build only; its parts stay in the inventory, unassigned.
+
+        sync=False is used when the server told us it was deleted (nothing to send back)."""
+        b = self.get_build(build_id)
+        if b is None:
+            return
         ids = [r["id"] for r in self.build_parts(build_id)]
-        self.assign(ids, None)
+        self.conn.executemany("UPDATE parts SET build_id = NULL, status = ?, updated_at = ? WHERE id = ?",
+                              [(sync_status(r["status"], None), self._now(), r["id"])
+                               for r in map(self.get, ids)])
         self.conn.execute("DELETE FROM builds WHERE id = ?", (build_id,))
+        if sync and b["sync_rev"] is not None:
+            self.conn.execute("INSERT OR REPLACE INTO sync_deleted (uid, rev) VALUES (?, ?)",
+                              (b["uid"], b["sync_rev"]))
+            if self.on_change:
+                self.on_change()
         self.conn.commit()
 
     def unique_build_name(self, name):
@@ -341,6 +425,74 @@ class Inventory:
             self.save({**part, "build_id": build_id})
         return build_id
 
+    # ---- sync (see SyncClient)
+    def sync_doc(self, build_id):
+        b = self.get_build(build_id)
+        return {
+            "format": BUILD_FILE_FORMAT, "version": 1, "name": b["name"],
+            "description": b["description"] or "", "notes": b["notes"] or "",
+            "parts": [{"uid": r["uid"], **{k: r[k] for k in FIELDS}} for r in self.build_parts(build_id)],
+        }
+
+    def apply_remote_build(self, uid, doc, rev, updated_at):
+        """Make the local copy of a build match the server's. Doesn't mark anything as changed."""
+        b = self.build_by_uid(uid)
+        name = str(doc.get("name") or "").strip() or "Synced build"
+        other = self.build_by_name(name)
+        if other is not None and (b is None or other["id"] != b["id"]):
+            name = self.unique_build_name(name)
+        desc, notes = str(doc.get("description") or ""), str(doc.get("notes") or "")
+        if b is None:
+            build_id = self.conn.execute(
+                "INSERT INTO builds (name, description, notes, created_at, uid, updated_at, sync_rev, dirty) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+                (name, desc, notes, self._now(), uid, updated_at, rev)).lastrowid
+        else:
+            build_id = b["id"]
+            self.conn.execute("UPDATE builds SET name = ?, description = ?, notes = ?, updated_at = ?, "
+                              "sync_rev = ?, dirty = 0 WHERE id = ?",
+                              (name, desc, notes, updated_at, rev, build_id))
+
+        def key(p):
+            return tuple(str(p.get(k) or "").strip().lower()
+                         for k in ("category", "manufacturer", "name", "model", "serial"))
+
+        raw_parts = [p for p in doc.get("parts") or [] if isinstance(p, dict) and p.get("name")]
+        doc_uids = {str(p.get("uid")) for p in raw_parts if p.get("uid")}
+        current = [dict(r) for r in self.build_parts(build_id)]
+        keep = set()
+        for raw in raw_parts:
+            part = clean_part(raw)
+            puid = str(raw.get("uid") or "") or new_uid()
+            row = self.conn.execute("SELECT id FROM parts WHERE uid = ?", (puid,)).fetchone()
+            if row is None:
+                # Same part entered on both computers before they first synced: match it up
+                # instead of ending up with two copies.
+                match = next((r for r in current if r["id"] not in keep and r["uid"] not in doc_uids
+                              and key(r) == key(part)), None)
+                if match:
+                    self.conn.execute("UPDATE parts SET uid = ? WHERE id = ?", (puid, match["id"]))
+                    row = {"id": match["id"]}
+            values = {**part, "build_id": build_id, "status": sync_status(part["status"], build_id),
+                      "updated_at": self._now()}
+            if row is None:
+                cols = ", ".join([*values, "uid"])
+                marks = ", ".join("?" * (len(values) + 1))
+                part_id = self.conn.execute(f"INSERT INTO parts ({cols}) VALUES ({marks})",
+                                            [*values.values(), puid]).lastrowid
+            else:
+                part_id = row["id"]
+                sets = ", ".join(f"{k} = ?" for k in values)
+                self.conn.execute(f"UPDATE parts SET {sets} WHERE id = ?", [*values.values(), part_id])
+            keep.add(part_id)
+        # Parts taken out of the build on the other computer stay here as spares.
+        for r in current:
+            if r["id"] not in keep:
+                self.conn.execute("UPDATE parts SET build_id = NULL, status = ?, updated_at = ? WHERE id = ?",
+                                  (sync_status(r["status"], None), self._now(), r["id"]))
+        self.conn.commit()
+        return build_id
+
     # ---- CSV
     def export_csv(self, path):
         rows = self.conn.execute(self.PART_SELECT + " ORDER BY p.id").fetchall()
@@ -365,6 +517,168 @@ class Inventory:
                 self.save(data)
                 count += 1
         return count
+
+
+# --------------------------------------------------------------------------- sync
+
+class SyncError(Exception):
+    pass
+
+
+def _ssl_context():
+    """For https servers: packaged macOS apps don't see the system certificates, so use certifi's."""
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def _ts(text):
+    """Parse a timestamp for comparing edits; old local-time values are taken as this computer's time."""
+    try:
+        t = datetime.fromisoformat(str(text))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return t if t.tzinfo else t.astimezone()
+
+
+class SyncClient:
+    """Two-way sync of builds with the companion server (server/sync_server.py).
+
+    Each build has a uid shared by every computer, the server revision it last synced (sync_rev)
+    and a count of unsent local changes (dirty). If both sides changed a build, the newest edit wins.
+    Only builds (and the parts in them) sync; spare parts stay on each computer.
+    Uses its own database connection so it can run on a background thread.
+    """
+
+    def __init__(self, db_path, url, token, timeout=10):
+        self.url = url.strip().rstrip("/")
+        if self.url and "://" not in self.url:
+            self.url = "http://" + self.url
+        self.token, self.timeout, self.db_path = token.strip(), timeout, db_path
+        self.stats = {"sent": 0, "received": 0, "deleted": 0}
+
+    def request(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method)
+        req.add_header("Accept", "application/json")
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        if self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=_ssl_context()) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise SyncError("The server rejected the sync token.") from e
+            if e.code == 409:
+                return 409, json.loads(e.read() or b"{}")
+            raise SyncError(f"Server error {e.code} for {method} {path}") from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            reason = getattr(e, "reason", e)
+            raise SyncError(f"Can't reach the sync server at {self.url} ({reason})") from e
+
+    def check(self):
+        """Test the URL and token. Returns how many builds the server has."""
+        status, info = self.request("GET", "/api/health")
+        if info.get("app") != "pc-parts-inventory-sync":
+            raise SyncError("That address isn't a PC Parts Inventory sync server.")
+        status, data = self.request("GET", "/api/builds")
+        return sum(1 for b in data["builds"] if not b["deleted"])
+
+    def run(self):
+        if not self.url:
+            raise SyncError("No sync server is set up.")
+        db = Inventory(self.db_path)
+        try:
+            self._sync(db)
+        finally:
+            db.conn.close()
+        return self.stats
+
+    # ---- the sync itself
+    def _remote(self):
+        return {b["uid"]: b for b in self.request("GET", "/api/builds")[1]["builds"]}
+
+    def _pull(self, db, uid):
+        status, data = self.request("GET", f"/api/builds/{uid}")
+        if data.get("deleted") or not data.get("build"):
+            b = db.build_by_uid(uid)
+            if b is not None:
+                db.delete_build(b["id"], sync=False)
+                self.stats["deleted"] += 1
+            return
+        db.apply_remote_build(uid, data["build"], data["rev"], data["updated_at"])
+        self.stats["received"] += 1
+
+    def _push(self, db, b, base_rev, force=False):
+        doc = db.sync_doc(b["id"])
+        status, data = self.request("PUT", f"/api/builds/{b['uid']}", {
+            "base_rev": base_rev, "updated_at": b["updated_at"], "build": doc, "force": force})
+        if status == 409:
+            return False  # changed on the server meanwhile; the next sync sorts it out
+        # Only clear "dirty" if nothing changed locally while we were sending.
+        cur = db.conn.execute("UPDATE builds SET sync_rev = ?, dirty = 0 WHERE id = ? AND dirty = ?",
+                              (data["rev"], b["id"], b["dirty"]))
+        if cur.rowcount == 0:
+            db.conn.execute("UPDATE builds SET sync_rev = ? WHERE id = ?", (data["rev"], b["id"]))
+        db.conn.commit()
+        self.stats["sent"] += 1
+        return True
+
+    def _sync(self, db):
+        remote = self._remote()
+
+        # 1. Builds deleted on this computer.
+        for t in db.conn.execute("SELECT * FROM sync_deleted").fetchall():
+            r = remote.get(t["uid"])
+            if r is not None and not r["deleted"] and r["rev"] == t["rev"]:
+                status, data = self.request("DELETE", f"/api/builds/{t['uid']}?base_rev={t['rev']}")
+                if status == 200:
+                    r["deleted"], r["rev"] = True, data["rev"]
+            # If it was edited elsewhere after we deleted it, the edit wins and it comes back.
+            db.conn.execute("DELETE FROM sync_deleted WHERE uid = ?", (t["uid"],))
+            db.conn.commit()
+
+        # 2. Builds made on both computers before they ever synced (e.g. a copied inventory.db):
+        #    pair them up by name instead of ending up with two copies.
+        local_uids = {r["uid"] for r in db.conn.execute("SELECT uid FROM builds")}
+        by_name = {r["name"].lower(): r for r in remote.values() if not r["deleted"] and r["uid"] not in local_uids}
+        for b in db.conn.execute("SELECT * FROM builds WHERE sync_rev IS NULL").fetchall():
+            r = by_name.pop(b["name"].lower(), None)
+            if r is not None and b["uid"] not in remote:
+                db.conn.execute("UPDATE builds SET uid = ? WHERE id = ?", (r["uid"], b["id"]))
+        db.conn.commit()
+
+        # 3. Every local build.
+        seen = set()
+        for b in db.conn.execute("SELECT * FROM builds").fetchall():
+            seen.add(b["uid"])
+            r = remote.get(b["uid"])
+            changed_here = b["dirty"] > 0 or b["sync_rev"] is None
+            if r is None:
+                self._push(db, b, None)
+            elif r["deleted"]:
+                if changed_here:
+                    self._push(db, b, r["rev"], force=True)  # edited here after it was deleted: keep it
+                else:
+                    db.delete_build(b["id"], sync=False)
+                    self.stats["deleted"] += 1
+            elif r["rev"] == b["sync_rev"]:
+                if changed_here:
+                    self._push(db, b, r["rev"])
+            elif not changed_here or _ts(r["updated_at"]) >= _ts(b["updated_at"]):
+                self._pull(db, b["uid"])  # newer on the server
+            else:
+                self._push(db, b, r["rev"], force=True)  # both changed, ours is newer
+
+        # 4. Builds that are only on the server.
+        for uid, r in remote.items():
+            if uid not in seen and not r["deleted"]:
+                self._pull(db, uid)
 
 
 # --------------------------------------------------------------------------- shared widgets
@@ -575,6 +889,64 @@ class BuildInfoDialog(Dialog):
         self.destroy()
 
 
+class SyncSettingsDialog(Dialog):
+    """Server address + token for syncing builds between computers."""
+
+    def __init__(self, app):
+        super().__init__(app, "Sync Settings")
+        self.app = app
+        db = app.db
+        body = self.body
+        body.columnconfigure(1, weight=1)
+        ttk.Label(body, text="Keep your builds in step on every computer by pointing each copy of the app\n"
+                             "at the same sync server (runs in Docker, e.g. on Unraid or a NAS).",
+                  justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        ttk.Label(body, text="Server address").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 8))
+        self.url = tk.StringVar(value=db.setting("sync_url"))
+        url_entry = ttk.Entry(body, textvariable=self.url, width=44)
+        url_entry.grid(row=1, column=1, sticky="ew", pady=3)
+        ttk.Label(body, text="e.g. http://192.168.1.20:8765 or http://tower:8765",
+                  foreground="#666").grid(row=2, column=1, sticky="w")
+        ttk.Label(body, text="Sync token").grid(row=3, column=0, sticky="w", pady=3)
+        self.token = tk.StringVar(value=db.setting("sync_token"))
+        self.token_entry = ttk.Entry(body, textvariable=self.token, show="•")
+        self.token_entry.grid(row=3, column=1, sticky="ew", pady=3)
+        self.show = tk.BooleanVar()
+        ttk.Checkbutton(body, text="Show token", variable=self.show,
+                        command=lambda: self.token_entry.config(show="" if self.show.get() else "•")
+                        ).grid(row=4, column=1, sticky="w")
+        self.enabled = tk.BooleanVar(value=db.setting("sync_enabled", "0") == "1")
+        ttk.Checkbutton(body, text="Sync automatically (at start-up, after changes and every minute)",
+                        variable=self.enabled).grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.msg = ttk.Label(body, text="Only builds and the parts in them sync. Spare parts stay on "
+                                        "each computer.", foreground="#666", wraplength=440, justify="left")
+        self.msg.grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        buttons = ttk.Frame(body)
+        buttons.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        ttk.Button(buttons, text="Test Connection", command=self.test).pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="Save", command=self.on_save).pack(side="right", padx=6)
+        self.bind("<Return>", lambda e: self.on_save())
+        self.run(url_entry)
+
+    def test(self):
+        self.msg.config(text="Connecting…", foreground="#666")
+        self.update_idletasks()
+        try:
+            n = SyncClient(self.app.db.path, self.url.get(), self.token.get(), timeout=6).check()
+        except SyncError as e:
+            return self.msg.config(text=f"✗ {e}", foreground="#b00020")
+        self.msg.config(text=f"✓ Connected. The server has {n} build(s).", foreground="#2e7d32")
+
+    def on_save(self):
+        url = self.url.get().strip()
+        if self.enabled.get() and not url:
+            return messagebox.showerror("Sync", "Enter the server address first.", parent=self)
+        self.result = {"sync_url": url, "sync_token": self.token.get().strip(),
+                       "sync_enabled": "1" if self.enabled.get() else "0"}
+        self.destroy()
+
+
 class PartPicker(Dialog):
     """Pick parts that aren't in any build yet. Returns a list of part ids."""
 
@@ -775,6 +1147,11 @@ class App(tk.Tk):
         self.sort_col, self.sort_desc = None, False
         self.rows = []
         self.build_windows = {}
+        self.sync_results = queue.Queue()
+        self.sync_thread = None
+        self.sync_again = False
+        self.sync_job = None
+        db.on_change = lambda: self.sync_soon(3000)
 
         try:
             import sv_ttk  # Windows 11 "Sun Valley" look; pip install sv-ttk
@@ -794,15 +1171,26 @@ class App(tk.Tk):
         self._build_toolbar()
         self._build_table()
         self._build_detail()
-        self.status = ttk.Label(self, anchor="w", padding=(10, 4), relief="sunken")
-        self.status.pack(fill="x", side="bottom")
+        status_bar = ttk.Frame(self, relief="sunken")
+        status_bar.pack(fill="x", side="bottom")
+        self.sync_label = ttk.Label(status_bar, anchor="e", padding=(10, 4), cursor="hand2")
+        self.sync_label.pack(side="right")
+        self.sync_label.bind("<Button-1>", lambda e: self.sync_clicked())
+        self.status = ttk.Label(status_bar, anchor="w", padding=(10, 4))
+        self.status.pack(side="left", fill="x", expand=True)
 
         bind_shortcut(self, "n", self.add_part)
         bind_shortcut(self, "b", self.new_build)
         bind_shortcut(self, "o", self.open_build_file)
         bind_shortcut(self, "f", lambda: self.search_entry.focus_set())
         self.search_var.trace_add("write", lambda *_: self.refresh())
+        self.bind("<F5>", lambda e: self.sync_now())
         self.data_changed()
+        self.update_sync_label()
+        self.after(200, self._poll_sync)
+        if self.sync_enabled():
+            self.sync_soon(500)
+        self.after(60_000, self._sync_timer)
 
     # ---- menus
     def _build_menus(self):
@@ -814,6 +1202,9 @@ class App(tk.Tk):
         m.add_separator()
         m.add_command(label="Import Parts from CSV…", command=self.import_csv)
         m.add_command(label="Export All Parts to CSV…", command=self.export_csv)
+        m.add_separator()
+        m.add_command(label="Sync Now", accelerator="F5", command=self.sync_now)
+        m.add_command(label="Sync Settings…", command=self.sync_settings)
         m.add_separator()
         m.add_command(label="Exit", command=self.destroy)
         menubar.add_cascade(label="File", menu=m)
@@ -1157,6 +1548,97 @@ class App(tk.Tk):
             return messagebox.showerror("Can't open build file", str(e))
         BuildFileViewer(self, data, path)
 
+    # ---- sync
+    def sync_enabled(self):
+        return self.db.setting("sync_enabled", "0") == "1" and bool(self.db.setting("sync_url"))
+
+    def sync_settings(self):
+        result = SyncSettingsDialog(self).result
+        if result:
+            for k, v in result.items():
+                self.db.set_setting(k, v)
+            self.update_sync_label()
+            if self.sync_enabled():
+                self.sync_now()
+
+    def sync_soon(self, delay_ms):
+        """Sync in a little while (edits come in bursts, so wait for them to settle)."""
+        if not self.sync_enabled():
+            return
+        if self.sync_job:
+            self.after_cancel(self.sync_job)
+        self.sync_job = self.after(delay_ms, self.sync_now)
+
+    def _sync_timer(self):
+        if self.sync_enabled():
+            self.sync_now(quiet=True)
+        self.after(60_000, self._sync_timer)
+
+    def sync_now(self, quiet=False):
+        self.sync_job = None
+        if not self.db.setting("sync_url"):
+            if not quiet:
+                self.sync_settings()
+            return
+        if self.sync_thread and self.sync_thread.is_alive():
+            self.sync_again = True
+            return
+        client = SyncClient(self.db.path, self.db.setting("sync_url"), self.db.setting("sync_token"))
+        self.sync_label.config(text="⟳ Syncing…", foreground="")
+
+        def work():
+            try:
+                self.sync_results.put(("ok", client.run()))
+            except SyncError as e:
+                self.sync_results.put(("error", str(e)))
+            except Exception as e:  # never let a sync bug take the app down
+                self.sync_results.put(("error", f"Sync failed: {e!r}"))
+
+        self.sync_thread = threading.Thread(target=work, daemon=True)
+        self.sync_thread.start()
+
+    def _poll_sync(self):
+        try:
+            while True:
+                kind, value = self.sync_results.get_nowait()
+                if kind == "ok":
+                    self.db.set_setting("sync_last", datetime.now().strftime("%H:%M"))
+                    self.db.set_setting("sync_error", "")
+                    if value["received"] or value["deleted"]:
+                        self.data_changed()
+                else:
+                    self.db.set_setting("sync_error", value)
+                self.update_sync_label()
+                if self.sync_again:
+                    self.sync_again = False
+                    self.sync_soon(500)
+        except queue.Empty:
+            pass
+        self.after(200, self._poll_sync)
+
+    def sync_clicked(self):
+        err = self.db.setting("sync_error")
+        if err and self.db.setting("sync_url"):
+            if messagebox.askretrycancel("Sync problem", f"{err}\n\nYour changes are kept here and will be "
+                                         "sent the next time a sync works."):
+                self.sync_now()
+        else:
+            self.sync_now()
+
+    def update_sync_label(self):
+        if not self.db.setting("sync_url"):
+            text, color = "Sync: not set up", "#888888"
+        elif self.db.setting("sync_error"):
+            text, color = "⚠ Sync failed – click for details", "#b00020"
+        elif self.db.setting("sync_last"):
+            pending = " (changes waiting)" if self.db.has_unsynced() else ""
+            text, color = f"✓ Synced {self.db.setting('sync_last')}{pending}", "#2e7d32"
+        else:
+            text, color = "Sync: click to sync now", "#888888"
+        if not self.sync_enabled() and self.db.setting("sync_url"):
+            text += "  (auto-sync off)"
+        self.sync_label.config(text=text, foreground=color)
+
     # ---- CSV
     def export_csv(self):
         path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")],
@@ -1188,7 +1670,12 @@ class App(tk.Tk):
             "• Builds menu → New Build, or pick a build to open its page: every part in it, "
             "the total cost, and a check for missing core parts.\n"
             "• On a build page, “Save Build File…” writes a .pcbuild file. "
-            "File → Open Build File shows any .pcbuild file and can import it."))
+            "File → Open Build File shows any .pcbuild file and can import it.\n\n"
+            "Syncing between computers\n"
+            "• Run the sync server (in the server folder; Docker or Unraid), then File → Sync Settings "
+            "on each computer and enter its address and token.\n"
+            "• Builds and the parts in them then stay the same everywhere. Spare parts stay on each "
+            "computer. F5 or clicking the sync status syncs right away."))
 
 
 if __name__ == "__main__":
