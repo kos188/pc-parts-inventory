@@ -35,8 +35,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install pyinstaller sv-ttk certifi
-      - run: pyinstaller --noconfirm --onefile --windowed --collect-data sv_ttk --name PC-Parts-Inventory pc_inventory.py
+      - run: pip install pyinstaller sv-ttk certifi pillow
+      - run: pyinstaller --noconfirm --onefile --windowed --collect-data sv_ttk --icon icon.png --name PC-Parts-Inventory pc_inventory.py
       - uses: actions/upload-artifact@v4
         with:
           name: PC-Parts-Inventory-Windows
@@ -45,12 +45,31 @@ jobs:
   macos:
     needs: test
     runs-on: macos-latest   # Apple Silicon (M1 and newer)
+    env:
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: Import Developer ID certificate (skipped if the secret isn't set)
+        if: env.MACOS_CERT_P12 != ''
+        env:
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          echo "$MACOS_CERT_P12" | base64 --decode > cert.p12
+          security create-keychain -p ci build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p ci build.keychain
+          security import cert.p12 -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
+          rm cert.p12
       - run: bash build_macos.sh
+        env:
+          MACOS_SIGN_ID: ${{ secrets.MACOS_SIGN_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
       - uses: actions/upload-artifact@v4
         with:
           name: PC-Parts-Inventory-macOS

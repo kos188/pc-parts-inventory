@@ -267,6 +267,11 @@ def _to_float(value):
         return None
 
 
+def split_serials(text):
+    """One serial per unit: 'A1, B2;C3' -> ['A1', 'B2', 'C3']."""
+    return [x.strip() for x in re.split(r"[,;\n]", text or "") if x.strip()]
+
+
 def _valid_date(text):
     if not text:
         return True
@@ -1576,7 +1581,7 @@ class PartDialog(Dialog):
         name_entry = field("Name *", "name", 1, 0,
                            suggest=lambda t: db.known_values("name", self.vars["category"].get()))
         field("Model / Part #", "model", 1, 2, suggest=lambda t: db.known_values("model"))
-        field("Serial #", "serial", 2, 0)
+        field("Serial # (one per unit)", "serial", 2, 0)
         field("Quantity", "quantity", 2, 2, "spin")
         field("Condition", "condition", 3, 0, "combo", CONDITIONS)
         field("Status", "status", 3, 2, "combo", STATUSES)
@@ -1704,6 +1709,12 @@ class PartDialog(Dialog):
         if not data["quantity"].isdigit():
             return messagebox.showerror("Bad quantity", "Quantity must be a whole number.", parent=self)
         data["quantity"] = int(data["quantity"])
+        serials = split_serials(data["serial"])
+        if serials and len(serials) != data["quantity"]:
+            return messagebox.showerror(
+                "Serial numbers", f"Quantity is {data['quantity']} but {len(serials)} serial number(s) given.\n"
+                "Enter one serial per unit, separated by commas, or leave it blank.", parent=self)
+        data["serial"] = ", ".join(serials)
         price = _to_float(data["price"])
         if data["price"] and price is None:
             return messagebox.showerror("Bad price", "Price must be a number.", parent=self)
