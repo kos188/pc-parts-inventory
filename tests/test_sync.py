@@ -125,8 +125,9 @@ class TestSync(Base):
         self.assertEqual(self.count_parts(b), 2)
         self.assertEqual({p["status"] for p in b.search()}, {"Installed"})
         # Nothing changed: another round sends and receives nothing.
-        self.assertEqual(self.sync(a), {"sent": 0, "received": 0, "deleted": 0})
-        self.assertEqual(self.sync(b), {"sent": 0, "received": 0, "deleted": 0})
+        for d in (a, b):
+            stats = self.sync(d)
+            self.assertEqual((stats["sent"], stats["received"], stats["deleted"], stats["fields"]), (0, 0, 0, None))
 
     def test_edits_flow_both_ways_without_duplicates(self):
         a, b = self.computer("desktop"), self.computer("laptop")

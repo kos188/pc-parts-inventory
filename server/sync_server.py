@@ -18,6 +18,9 @@ API (JSON; send "Authorization: Bearer <SYNC_TOKEN>")
   GET    /api/builds/<uid>            -> {uid, rev, deleted, updated_at, build}
   PUT    /api/builds/<uid>            body {base_rev, updated_at, build, force?} -> {rev} | 409 {rev}
   DELETE /api/builds/<uid>?base_rev=N -> {rev} | 409 {rev}
+  GET    /api/shared/<name>           -> {name, rev, updated_at, doc}   (rev null if never saved)
+  PUT    /api/shared/<name>           body {base_rev, updated_at, doc, force?} -> {rev} | 409 {rev}
+         Shared settings for every app; "fields" holds the custom field definitions.
 The web page at / lists the builds and lets you download them (browser asks for the token as password).
 """
 
@@ -36,10 +39,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 APP_ID = "pc-parts-inventory-sync"
-API_VERSION = 1
+API_VERSION = 2  # 2: /api/shared
 BUILD_FILE_FORMAT = "pc-parts-inventory-build"
 MAX_BODY = 5 * 1024 * 1024
 UID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+SHARED_RE = re.compile(r"^[a-z_]{1,32}$")
 
 TOKEN = os.environ.get("SYNC_TOKEN", "")
 DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent / "data"))
@@ -69,6 +73,26 @@ class Store:
                 updated_at TEXT,
                 doc TEXT,
                 filename TEXT)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS shared (
+                name TEXT PRIMARY KEY, rev INTEGER NOT NULL, updated_at TEXT, doc TEXT)""")
+
+    def get_shared(self, name):
+        with self.connect() as c:
+            r = c.execute("SELECT * FROM shared WHERE name = ?", (name,)).fetchone()
+        if r is None:
+            return {"name": name, "rev": None, "updated_at": None, "doc": None}
+        return {"name": name, "rev": r["rev"], "updated_at": r["updated_at"], "doc": json.loads(r["doc"])}
+
+    def put_shared(self, name, doc, updated_at, base_rev, force=False):
+        with WRITE_LOCK, self.connect() as c:
+            cur = c.execute("SELECT rev FROM shared WHERE name = ?", (name,)).fetchone()
+            cur_rev = cur["rev"] if cur else None
+            if not force and cur_rev != base_rev:
+                return False, cur_rev
+            rev = (cur_rev or 0) + 1
+            c.execute("INSERT OR REPLACE INTO shared (name, rev, updated_at, doc) VALUES (?, ?, ?, ?)",
+                      (name, rev, updated_at or now(), json.dumps(doc)))
+            return True, rev
 
     def connect(self):
         c = sqlite3.connect(self.db_path, timeout=10)
@@ -222,6 +246,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.deny()
             if parts == ["api", "builds"]:
                 return self.send_json(200, {"builds": self.store.list(), "server_time": now()})
+            if len(parts) == 3 and parts[1] == "shared" and SHARED_RE.match(parts[2]):
+                return self.send_json(200, self.store.get_shared(parts[2]))
             if len(parts) == 3 and parts[1] == "builds":
                 r = self.store.get(parts[2])
                 if r is None:
@@ -248,6 +274,16 @@ class Handler(BaseHTTPRequestHandler):
         url, parts = self.route()
         if not self.authorized():
             return self.deny()
+        if len(parts) == 3 and parts[:2] == ["api", "shared"] and SHARED_RE.match(parts[2]):
+            try:
+                body = self.read_json()
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+            if "doc" not in body:
+                return self.send_json(400, {"error": "missing doc"})
+            ok, rev = self.store.put_shared(parts[2], body["doc"], body.get("updated_at"), body.get("base_rev"),
+                                            bool(body.get("force")))
+            return self.send_json(200 if ok else 409, {"rev": rev})
         if len(parts) != 3 or parts[:2] != ["api", "builds"] or not UID_RE.match(parts[2]):
             return self.send_json(404, {"error": "not found"})
         try:

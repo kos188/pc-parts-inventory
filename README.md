@@ -7,6 +7,8 @@ A desktop app for keeping track of your PC hardware and the builds it goes into.
 - Save a build as a `.pcbuild` file to share or archive it, and open other people's build files.
 - Import and export your parts as CSV.
 - **Sync builds between computers** (for example a desktop and a MacBook) through a small server you run in Docker or on Unraid.
+- **Custom fields** for each kind of part, for example socket, cores and clock speeds for CPUs, PCIe or MXM for GPUs, DIMM or SODIMM and capacity for RAM, and capacity and form factor for drives. A set of common fields comes built in. Add your own under **Parts → Custom Fields…** (text, number with a unit, choice list, or size in MB/GB/TB). They show in a **Key Specs** column, and you can search them.
+- **Autocomplete** while typing: the search box suggests names, brands, models, builds and field values, and the part form suggests values you've used before. Use ↑/↓ and Enter, or click.
 - Light and dark mode (**View → Appearance**). By default it follows your system setting.
 - Tables work like Excel: drag a column edge to resize it, or double-click the edge to fit the column to its contents. Widths are remembered.
 - **Built-in updates:** the app checks GitHub once a day, and **Help → Check for Updates** checks on demand. **Update Now** downloads the new version, swaps it in and restarts the app.
@@ -32,7 +34,7 @@ You can also run it from source: `pip install sv-ttk` (optional, for the Windows
  MacBook app ─┘
 ```
 
-**What syncs:** every build, including its name, description, notes and the parts in it, with all their details.
+**What syncs:** every build, including its name, description, notes and the parts in it, with all their details, plus your custom field definitions. Syncing field definitions needs the server from version 1.2.0 or later, so on Unraid, apply the container update.
 Spare parts that aren't in a build stay on each computer.
 
 **How it behaves:**

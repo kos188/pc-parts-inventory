@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
 
-APP_VERSION = "1.1.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
+APP_VERSION = "1.2.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
 UPDATE_REPO = "kos188/pc-parts-inventory"
 
 
@@ -62,17 +62,154 @@ F_ALL = "All parts"
 F_NONE = "Not in a build"
 F_ANY = "In any build"
 
+# Free-text extras pre-filled in the Specs box (the common specs are proper fields now, see DEFAULT_FIELDS).
 SPEC_TEMPLATES = {
-    "CPU": "Socket: \nCores/Threads: \nBase/Boost clock: \nTDP: \n",
-    "GPU": "Chipset: \nVRAM: \nLength (mm): \nPower connectors: \n",
-    "Motherboard": "Socket: \nChipset: \nForm factor: \nRAM type/slots: \nM.2 slots: \n",
-    "RAM": "Type (DDR4/DDR5): \nCapacity: \nSpeed: \nTimings: \nModules: \n",
-    "Storage": "Type (NVMe/SATA SSD/HDD): \nCapacity: \nInterface: \nHealth: \n",
-    "PSU": "Wattage: \nEfficiency: \nModular: \nATX 3.x / 12VHPWR: \n",
-    "Case": "Form factor: \nMax GPU length: \nMax cooler height: \nColor: \n",
-    "CPU Cooler": "Type (Air/AIO): \nSize: \nSocket support: \nHeight (mm): \n",
+    "CPU": "TDP: \n",
+    "GPU": "Length (mm): \nPower connectors: \n",
+    "Motherboard": "M.2 slots: \n",
+    "RAM": "Timings: \nModules: \n",
+    "Storage": "Interface: \nHealth: \n",
+    "PSU": "Efficiency: \nModular: \nATX 3.x / 12VHPWR: \n",
+    "Case": "Max GPU length: \nMax cooler height: \nColor: \n",
+    "CPU Cooler": "Size: \nSocket support: \nHeight (mm): \n",
     "Case Fan": "Size: \nRGB: \nConnector: \n",
 }
+
+# ---- custom fields
+# Each part can have extra fields depending on its category. You can add/edit/remove them
+# (Parts → Custom Fields…); these are the ones a new inventory starts with.
+FIELD_TYPES = {"text": "Text", "number": "Number", "choice": "Choice list", "size": "Size (MB / GB / TB)"}
+SIZE_UNITS = ["MB", "GB", "TB"]
+DEFAULT_FIELDS = [
+    {"key": "socket", "label": "Socket", "type": "choice", "categories": ["CPU", "Motherboard", "CPU Cooler"],
+     "options": ["AM4", "AM5", "LGA1151", "LGA1200", "LGA1700", "LGA1851", "sTR5", "SP5"]},
+    {"key": "cores", "label": "Cores", "type": "number", "unit": "", "categories": ["CPU"]},
+    {"key": "threads", "label": "Threads", "type": "number", "unit": "", "categories": ["CPU"]},
+    {"key": "base_clock", "label": "Base clock", "type": "number", "unit": "GHz", "categories": ["CPU"]},
+    {"key": "boost_clock", "label": "Boost clock", "type": "number", "unit": "GHz", "categories": ["CPU"]},
+    {"key": "gpu_form_factor", "label": "Form factor", "type": "choice", "categories": ["GPU"],
+     "options": ["PCIe", "MXM", "Integrated", "External (eGPU)"]},
+    {"key": "chipset", "label": "Chipset", "type": "text", "categories": ["GPU", "Motherboard"]},
+    {"key": "vram", "label": "VRAM", "type": "size", "categories": ["GPU"]},
+    {"key": "ram_module", "label": "Module type", "type": "choice", "categories": ["RAM"],
+     "options": ["DIMM", "SODIMM", "CAMM2", "Soldered"]},
+    {"key": "ram_type", "label": "Memory type", "type": "choice", "categories": ["RAM", "Motherboard"],
+     "options": ["DDR3", "DDR4", "DDR5", "LPDDR4X", "LPDDR5", "LPDDR5X"]},
+    {"key": "capacity", "label": "Capacity", "type": "size", "categories": ["RAM", "Storage"]},
+    {"key": "ram_speed", "label": "Speed", "type": "number", "unit": "MT/s", "categories": ["RAM"]},
+    {"key": "storage_type", "label": "Drive type", "type": "choice", "categories": ["Storage"],
+     "options": ["NVMe SSD", "SATA SSD", "HDD", "SSHD", "USB / External"]},
+    {"key": "storage_form_factor", "label": "Form factor", "type": "choice", "categories": ["Storage"],
+     "options": ["M.2 2280", "M.2 2242", "M.2 2230", "2.5\"", "3.5\"", "U.2", "mSATA"]},
+    {"key": "board_form_factor", "label": "Form factor", "type": "choice", "categories": ["Motherboard", "Case"],
+     "options": ["E-ATX", "ATX", "Micro-ATX", "Mini-ITX", "Mini-DTX"]},
+    {"key": "wattage", "label": "Wattage", "type": "number", "unit": "W", "categories": ["PSU"]},
+    {"key": "psu_form_factor", "label": "Form factor", "type": "choice", "categories": ["PSU"],
+     "options": ["ATX", "SFX", "SFX-L", "TFX", "Flex ATX"]},
+    {"key": "cooler_type", "label": "Cooler type", "type": "choice", "categories": ["CPU Cooler"],
+     "options": ["Air", "AIO liquid", "Custom loop", "Low profile"]},
+]
+# Old "Label: value" lines from the specs templates that move into fields when the database is upgraded.
+SPEC_MIGRATION = {
+    "CPU": {"Socket": "socket"},
+    "GPU": {"Chipset": "chipset", "VRAM": "vram"},
+    "Motherboard": {"Socket": "socket", "Chipset": "chipset", "Form factor": "board_form_factor"},
+    "RAM": {"Type (DDR4/DDR5)": "ram_type", "Capacity": "capacity", "Speed": "ram_speed"},
+    "Storage": {"Type (NVMe/SATA SSD/HDD)": "storage_type", "Capacity": "capacity"},
+    "PSU": {"Wattage": "wattage"},
+    "Case": {"Form factor": "board_form_factor"},
+    "CPU Cooler": {"Type (Air/AIO)": "cooler_type"},
+}
+OLD_TEMPLATE_LABELS = {"Cores/Threads", "Base/Boost clock", "RAM type/slots", "Capacity", "Speed", "VRAM",
+                       "Chipset", "Socket", "Form factor", "Wattage", "Type (DDR4/DDR5)",
+                       "Type (NVMe/SATA SSD/HDD)", "Type (Air/AIO)"}
+
+
+def _num_text(v):
+    return f"{v:g}" if isinstance(v, float) else str(v)
+
+
+def parse_size(text):
+    """'2tb', '2 TB', '512' (GB), '1.5 T' -> '2 TB' / '512 GB' / '1.5 TB'. None if it isn't a size."""
+    m = re.fullmatch(r"\s*([0-9]+(?:[.,][0-9]+)?)\s*([mgt])?i?b?\s*", str(text), re.I)
+    if not m:
+        return None
+    num = float(m.group(1).replace(",", "."))
+    unit = (m.group(2) or "g").upper() + "B"
+    return f"{num:g} {unit}"
+
+
+def size_in_gb(text):
+    s = parse_size(text)
+    if not s:
+        return None
+    num, unit = s.split()
+    return float(num) * {"MB": 1 / 1024, "GB": 1, "TB": 1024}[unit]
+
+
+def normalize_field(fdef, raw):
+    """Clean up a typed value. Returns (value, error); an empty value is ('', None)."""
+    raw = str(raw if raw is not None else "").strip()
+    if not raw:
+        return "", None
+    kind = fdef.get("type")
+    if kind == "number":
+        unit = fdef.get("unit") or ""
+        text = raw[: -len(unit)].strip() if unit and raw.lower().endswith(unit.lower()) else raw
+        try:
+            num = float(text.replace(",", ""))
+        except ValueError:
+            return None, f"{fdef['label']} must be a number" + (f" (in {unit})" if unit else "") + "."
+        return (int(num) if num.is_integer() else num), None
+    if kind == "size":
+        value = parse_size(raw)
+        if value is None:
+            return None, f"{fdef['label']} must be a size like 512 GB or 2 TB."
+        return value, None
+    return raw, None
+
+
+def format_field(fdef, value, with_label=False):
+    """How a field value reads in the table summary and the details panel."""
+    if value in (None, ""):
+        return ""
+    text = _num_text(value)
+    if fdef.get("type") == "number":
+        unit = fdef.get("unit") or ""
+        if unit:
+            text = f"{text} {unit}"
+        elif not with_label:
+            text = f"{text} {fdef['label'].lower()}"
+    return text
+
+
+def part_extra(row):
+    """The custom field values of a part row/dict."""
+    raw = row["extra"] if hasattr(row, "keys") and "extra" in row.keys() else None
+    if raw is None and isinstance(row, dict):
+        raw = row.get("extra")
+    if isinstance(raw, dict):
+        return raw
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def clean_fields(defs):
+    """Validate a list of field definitions (from settings, a build file or the server)."""
+    out, keys = [], set()
+    for d in defs if isinstance(defs, list) else []:
+        if not isinstance(d, dict) or not d.get("key") or not d.get("label") or d["key"] in keys:
+            continue
+        keys.add(d["key"])
+        out.append({"key": str(d["key"]), "label": str(d["label"]),
+                    "type": d.get("type") if d.get("type") in FIELD_TYPES else "text",
+                    "unit": str(d.get("unit") or ""),
+                    "options": [str(o) for o in d.get("options") or [] if str(o).strip()],
+                    "categories": [str(c) for c in d.get("categories") or []]})
+    return out
 
 # (key, header label, width, anchor)
 MAIN_COLUMNS = [
@@ -80,6 +217,7 @@ MAIN_COLUMNS = [
     ("category", "Category", 95, "w"),
     ("manufacturer", "Brand", 100, "w"),
     ("name", "Name / Model", 220, "w"),
+    ("summary", "Key Specs", 200, "w"),
     ("quantity", "Qty", 45, "e"),
     ("build_name", "Build", 130, "w"),
     ("status", "Status", 80, "w"),
@@ -92,6 +230,7 @@ BUILD_COLUMNS = [
     ("category", "Category", 100, "w"),
     ("manufacturer", "Brand", 100, "w"),
     ("name", "Name", 230, "w"),
+    ("summary", "Key Specs", 200, "w"),
     ("model", "Model / Part #", 120, "w"),
     ("quantity", "Qty", 45, "e"),
     ("condition", "Condition", 85, "w"),
@@ -145,6 +284,9 @@ def cat_order(row):
 def clean_part(row):
     """Normalise a part dict coming from a CSV or .pcbuild file."""
     data = {k: str(row.get(k) if row.get(k) is not None else "").strip() for k in FIELDS}
+    extra = row.get("extra")
+    data["extra"] = {str(k): v for k, v in extra.items() if isinstance(v, (str, int, float)) and v != ""} \
+        if isinstance(extra, dict) else {}
     data["category"] = data["category"] or "Other"
     data["quantity"] = _to_int(data["quantity"], 1)
     data["price"] = _to_float(data["price"])
@@ -214,7 +356,7 @@ class Inventory:
             for name, decl in cols:
                 if name not in have:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
-        add_cols("parts", [("build_id", "INTEGER"), ("uid", "TEXT")])
+        add_cols("parts", [("build_id", "INTEGER"), ("uid", "TEXT"), ("extra", "TEXT NOT NULL DEFAULT '{}'")])
         # uid: same build/part on every computer; sync_rev: server revision last synced;
         # dirty: count of local changes not yet sent to the server.
         add_cols("builds", [("uid", "TEXT"), ("updated_at", "TEXT"), ("sync_rev", "INTEGER"),
@@ -227,7 +369,87 @@ class Inventory:
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS builds_uid ON builds(uid)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS parts_uid ON parts(uid)")
         self.conn.commit()
+        self._fields_cache = None
+        if self.conn.execute("SELECT 1 FROM settings WHERE key = 'custom_fields'").fetchone() is None:
+            # First run with custom fields: start with the defaults (not "changed", so a server copy wins).
+            self.set_setting("custom_fields", json.dumps(DEFAULT_FIELDS))
+            self._migrate_specs()
 
+    def _migrate_specs(self):
+        """Move 'Socket: AM5'-style lines from the old specs templates into the new fields."""
+        defs = {f["key"]: f for f in self.fields()}
+        for r in self.conn.execute("SELECT id, category, specs, extra FROM parts").fetchall():
+            mapping = SPEC_MIGRATION.get(r["category"], {})
+            extra, kept, changed = part_extra(r), [], False
+            for line in (r["specs"] or "").splitlines():
+                label, sep, value = line.partition(":")
+                label, value = label.strip(), value.strip()
+                if sep and label in mapping and mapping[label] in defs:
+                    if not value:
+                        changed = True  # empty template line: drop it
+                        continue
+                    clean, err = normalize_field(defs[mapping[label]], value)
+                    if not err and mapping[label] not in extra:
+                        extra[mapping[label]] = clean
+                        changed = True
+                        continue
+                elif sep and not value and label in OLD_TEMPLATE_LABELS:
+                    changed = True
+                    continue
+                kept.append(line)
+            if changed:
+                self.conn.execute("UPDATE parts SET specs = ?, extra = ? WHERE id = ?",
+                                  ("\n".join(kept).strip(), json.dumps(extra), r["id"]))
+        self.conn.commit()
+
+    # ---- custom fields
+    def fields(self):
+        # Re-read every time (a sync on another connection may have changed them); parse only on change.
+        raw = self.setting("custom_fields", "[]")
+        if self._fields_cache is None or self._fields_cache[0] != raw:
+            try:
+                parsed = clean_fields(json.loads(raw))
+            except ValueError:
+                parsed = []
+            self._fields_cache = (raw, parsed)
+        return self._fields_cache[1]
+
+    def fields_for(self, category):
+        return [f for f in self.fields() if not f["categories"] or category in f["categories"]]
+
+    def set_fields(self, defs, changed=True, updated_at=None):
+        """Save field definitions. changed=False when they came from the sync server."""
+        self.set_setting("custom_fields", json.dumps(clean_fields(defs)))
+        self._fields_cache = None
+        if changed:
+            self.set_setting("fields_dirty", _to_int(self.setting("fields_dirty", "0")) + 1)
+            self.set_setting("fields_updated_at", updated_at or self._utcnow())
+            if self.on_change:
+                self.on_change()
+
+    def merge_fields(self, defs):
+        """Add field definitions we don't have yet (from a build file or synced build)."""
+        have = {f["key"] for f in self.fields()}
+        new = [f for f in clean_fields(defs) if f["key"] not in have]
+        if new:
+            self.set_fields([*self.fields(), *new])
+
+    def used_fields(self, rows):
+        keys = {k for r in rows for k in part_extra(r)}
+        return [f for f in self.fields() if f["key"] in keys]
+
+    def field_values(self, key, category=None):
+        """Values used so far for one field (for suggestions while typing)."""
+        sql, args = "SELECT extra FROM parts WHERE extra LIKE ?", [f'%"{key}"%']
+        if category:
+            sql += " AND category = ?"
+            args.append(category)
+        seen = {}
+        for (raw,) in self.conn.execute(sql, args):
+            v = part_extra({"extra": raw}).get(key)
+            if v not in (None, ""):
+                seen[_num_text(v).lower()] = _num_text(v)
+        return sorted(seen.values(), key=str.lower)
     # ---- settings
     def setting(self, key, default=""):
         r = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
@@ -249,7 +471,8 @@ class Inventory:
 
     def has_unsynced(self):
         return bool(self.conn.execute("SELECT 1 FROM builds WHERE dirty > 0 OR sync_rev IS NULL").fetchone()
-                    or self.conn.execute("SELECT 1 FROM sync_deleted").fetchone())
+                    or self.conn.execute("SELECT 1 FROM sync_deleted").fetchone()
+                    or _to_int(self.setting("fields_dirty", "0")) > 0)
 
     @staticmethod
     def _now():
@@ -266,8 +489,9 @@ class Inventory:
         if text:
             like = f"%{text}%"
             sql += (" AND (p.name LIKE ? OR p.manufacturer LIKE ? OR p.model LIKE ? OR p.serial LIKE ?"
-                    " OR p.location LIKE ? OR p.specs LIKE ? OR p.notes LIKE ? OR b.name LIKE ?)")
-            args += [like] * 8
+                    " OR p.location LIKE ? OR p.specs LIKE ? OR p.notes LIKE ? OR b.name LIKE ?"
+                    " OR p.category LIKE ? OR p.extra LIKE ?)")
+            args += [like] * 10
         if category != "All":
             sql += " AND p.category = ?"
             args.append(category)
@@ -291,6 +515,8 @@ class Inventory:
         row["build_id"] = data.get("build_id") or None
         row["status"] = sync_status(row["status"], row["build_id"])
         row["updated_at"] = self._now()
+        if "extra" in data or part_id is None:  # editing without "extra" keeps the part's field values
+            row["extra"] = json.dumps({k: v for k, v in part_extra(data).items() if v not in (None, "")})
         old_build = None
         if part_id is None:
             row["uid"] = new_uid()
@@ -326,9 +552,13 @@ class Inventory:
         self._touch(*touched)
         self.conn.commit()
 
-    def known_values(self, column):
-        rows = self.conn.execute(
-            f"SELECT DISTINCT {column} FROM parts WHERE {column} != '' ORDER BY {column}")
+    def known_values(self, column, category=None):
+        """Values already used in a column (for suggestions while typing)."""
+        sql, args = f"SELECT DISTINCT {column} FROM parts WHERE {column} != ''", []
+        if category:
+            sql += " AND category = ?"
+            args.append(category)
+        rows = self.conn.execute(sql + f" ORDER BY {column} COLLATE NOCASE", args)
         return [r[0] for r in rows]
 
     # ---- builds
@@ -404,7 +634,8 @@ class Inventory:
             "name": b["name"],
             "description": b["description"] or "",
             "notes": b["notes"] or "",
-            "parts": [{k: r[k] for k in FIELDS} for r in self.build_parts(build_id)],
+            "parts": [{**{k: r[k] for k in FIELDS}, "extra": part_extra(r)} for r in self.build_parts(build_id)],
+            "fields": self.used_fields(self.build_parts(build_id)),
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -424,6 +655,7 @@ class Inventory:
         return data
 
     def import_build(self, data):
+        self.merge_fields(data.get("fields"))
         build_id = self.create_build(self.unique_build_name(str(data.get("name", ""))),
                                      str(data.get("description") or ""), str(data.get("notes") or ""))
         for part in data["parts"]:
@@ -436,11 +668,17 @@ class Inventory:
         return {
             "format": BUILD_FILE_FORMAT, "version": 1, "name": b["name"],
             "description": b["description"] or "", "notes": b["notes"] or "",
-            "parts": [{"uid": r["uid"], **{k: r[k] for k in FIELDS}} for r in self.build_parts(build_id)],
+            "parts": [{"uid": r["uid"], **{k: r[k] for k in FIELDS}, "extra": part_extra(r)}
+                      for r in self.build_parts(build_id)],
+            "fields": self.used_fields(self.build_parts(build_id)),
         }
 
     def apply_remote_build(self, uid, doc, rev, updated_at):
         """Make the local copy of a build match the server's. Doesn't mark anything as changed."""
+        have = {f["key"] for f in self.fields()}
+        new_defs = [f for f in clean_fields(doc.get("fields")) if f["key"] not in have]
+        if new_defs:  # (an older sync server doesn't sync field definitions on their own)
+            self.set_fields([*self.fields(), *new_defs], changed=False)
         b = self.build_by_uid(uid)
         name = str(doc.get("name") or "").strip() or "Synced build"
         other = self.build_by_name(name)
@@ -479,7 +717,9 @@ class Inventory:
                     self.conn.execute("UPDATE parts SET uid = ? WHERE id = ?", (puid, match["id"]))
                     row = {"id": match["id"]}
             values = {**part, "build_id": build_id, "status": sync_status(part["status"], build_id),
-                      "updated_at": self._now()}
+                      "updated_at": self._now(), "extra": json.dumps(part["extra"])}
+            if "extra" not in raw and row is not None:
+                del values["extra"]  # sent by an app older than custom fields: keep our values
             if row is None:
                 cols = ", ".join([*values, "uid"])
                 marks = ", ".join("?" * (len(values) + 1))
@@ -501,20 +741,37 @@ class Inventory:
     # ---- CSV
     def export_csv(self, path):
         rows = self.conn.execute(self.PART_SELECT + " ORDER BY p.id").fetchall()
+        defs = self.fields()
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["id", *FIELDS, "build"])
+            # Custom fields get one column each, headed "field:<key>" (e.g. field:capacity).
+            w.writerow(["id", *FIELDS, "build", *(f"field:{d['key']}" for d in defs)])
             for r in rows:
-                w.writerow([r["id"], *(r[k] for k in FIELDS), r["build_name"] or ""])
+                extra = part_extra(r)
+                w.writerow([r["id"], *(r[k] for k in FIELDS), r["build_name"] or "",
+                            *(_num_text(extra.get(d["key"], "")) for d in defs)])
         return len(rows)
 
     def import_csv(self, path):
         count = 0
         with open(path, newline="", encoding="utf-8-sig") as f:
+            defs = {d["key"]: d for d in self.fields()}
+            by_label = {}
+            for d in self.fields():
+                by_label.setdefault(d["label"].lower(), []).append(d)
             for row in csv.DictReader(f):
                 data = clean_part(row)
                 if not data["name"]:
                     continue
+                for col, value in row.items():
+                    col = (col or "").strip()
+                    d = defs.get(col[6:]) if col.lower().startswith("field:") else None
+                    if d is None:  # also accept a plain field label as the column name
+                        d = next((x for x in by_label.get(col.lower(), [])
+                                  if not x["categories"] or data["category"] in x["categories"]), None)
+                    if d and value and value.strip():
+                        clean, err = normalize_field(d, value)
+                        data["extra"][d["key"]] = clean if not err else value.strip()
                 build_name = (row.get("build") or "").strip()
                 if build_name:
                     b = self.build_by_name(build_name)
@@ -527,7 +784,9 @@ class Inventory:
 # --------------------------------------------------------------------------- sync
 
 class SyncError(Exception):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 def _ssl_context():
@@ -563,7 +822,7 @@ class SyncClient:
         if self.url and "://" not in self.url:
             self.url = "http://" + self.url
         self.token, self.timeout, self.db_path = token.strip(), timeout, db_path
-        self.stats = {"sent": 0, "received": 0, "deleted": 0}
+        self.stats = {"sent": 0, "received": 0, "deleted": 0, "fields": None}
 
     def request(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
@@ -581,7 +840,7 @@ class SyncClient:
                 raise SyncError("The server rejected the sync token.") from e
             if e.code == 409:
                 return 409, json.loads(e.read() or b"{}")
-            raise SyncError(f"Server error {e.code} for {method} {path}") from e
+            raise SyncError(f"Server error {e.code} for {method} {path}", e.code) from e
         except (urllib.error.URLError, OSError, ValueError) as e:
             reason = getattr(e, "reason", e)
             raise SyncError(f"Can't reach the sync server at {self.url} ({reason})") from e
@@ -634,7 +893,46 @@ class SyncClient:
         self.stats["sent"] += 1
         return True
 
+    def _sync_fields(self, db):
+        """Custom field definitions: one shared copy on the server, newest change wins."""
+        try:
+            _, r = self.request("GET", "/api/shared/fields")
+        except SyncError as e:
+            if e.code == 404:  # server from before custom fields: update the container to sync them
+                self.stats["fields"] = "unsupported"
+                return
+            raise
+        local_rev = db.setting("fields_rev") or None
+        local_rev = int(local_rev) if local_rev else None
+        dirty = _to_int(db.setting("fields_dirty", "0"))
+        updated = db.setting("fields_updated_at") or db._utcnow()
+
+        def push(base, force=False):
+            status, data = self.request("PUT", "/api/shared/fields", {
+                "base_rev": base, "updated_at": updated, "doc": db.fields(), "force": force})
+            if status == 409:
+                return
+            db.set_setting("fields_rev", data["rev"])
+            if _to_int(db.setting("fields_dirty", "0")) == dirty:
+                db.set_setting("fields_dirty", 0)
+            self.stats["fields"] = "sent"
+
+        if r["rev"] is None:
+            push(None)
+        elif r["rev"] == local_rev:
+            if dirty:
+                push(r["rev"])
+        elif not dirty or _ts(r["updated_at"]) >= _ts(updated):
+            db.set_fields(r["doc"], changed=False)
+            db.set_setting("fields_rev", r["rev"])
+            db.set_setting("fields_dirty", 0)
+            db.set_setting("fields_updated_at", r["updated_at"] or "")
+            self.stats["fields"] = "received"
+        else:
+            push(r["rev"], force=True)
+
     def _sync(self, db):
+        self._sync_fields(db)
         remote = self._remote()
 
         # 1. Builds deleted on this computer.
@@ -977,7 +1275,183 @@ def make_tree(parent, columns, sort_cb=None, layout=None):
     return frame, tree
 
 
-def part_values(row, columns):
+class AutocompleteMixin:
+    """Suggests matching values in a little drop-down list while you type.
+
+    suggest is a list of values, or a function(text) returning one. Pick with the mouse, or with
+    Up/Down then Enter or Tab; Esc closes the list. In an entry, Down shows every suggestion.
+    """
+
+    IGNORE_KEYS = {"Up", "Down", "Return", "KP_Enter", "Escape", "Tab", "ISO_Left_Tab", "Left", "Right",
+                   "Home", "End", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R",
+                   "Meta_L", "Meta_R", "Super_L", "Super_R", "Caps_Lock"}
+
+    def setup_autocomplete(self, suggest, max_items=8, on_pick=None):
+        self.suggest, self.max_items, self.on_pick = suggest, max_items, on_pick
+        self.popup = self.listbox = None
+        self.bind("<KeyRelease>", self._ac_key, add="+")
+        self.bind("<Down>", lambda e: self._ac_move(1))
+        self.bind("<Up>", lambda e: self._ac_move(-1))
+        self.bind("<Return>", self._ac_return)
+        self.bind("<KP_Enter>", self._ac_return)
+        self.bind("<Escape>", self._ac_escape)
+        self.bind("<Tab>", self._ac_tab)
+        self.bind("<FocusOut>", lambda e: self.after(200, self._ac_close_unless_focused), add="+")
+        self.bind("<Destroy>", lambda e: self._ac_close() if e.widget is self else None, add="+")
+
+    # ---- matching
+    def matches(self, text, show_all=False):
+        items = self.suggest(text) if callable(self.suggest) else self.suggest
+        t = text.strip().lower()
+        if not t:
+            return list(items)[: self.max_items * 3] if show_all else []
+        starts, words, contains = [], [], []
+        for item in items:
+            low = str(item).lower()
+            if low == t:
+                continue
+            if low.startswith(t):
+                starts.append(item)
+            elif any(w.startswith(t) for w in re.split(r"[\s\-/(),.]+", low)):
+                words.append(item)
+            elif t in low:
+                contains.append(item)
+        return (starts + words + contains)[: self.max_items * 3]
+
+    # ---- keys
+    def _ac_key(self, event):
+        if event.keysym in self.IGNORE_KEYS:
+            return
+        self._ac_show(self.matches(self.get()))
+
+    def _ac_move(self, step):
+        if not self.popup:
+            if isinstance(self, ttk.Combobox):
+                return None  # let the combobox open its own list
+            self._ac_show(self.matches(self.get(), show_all=True))
+            return "break"
+        size = self.listbox.size()
+        cur = self.listbox.curselection()
+        i = (cur[0] + step) if cur else (0 if step > 0 else size - 1)
+        i = max(0, min(size - 1, i))
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(i)
+        self.listbox.see(i)
+        return "break"
+
+    def _ac_selected(self):
+        if self.popup and self.listbox.curselection():
+            return self.listbox.get(self.listbox.curselection()[0])
+        return None
+
+    def _ac_return(self, event):
+        value = self._ac_selected()
+        if value is not None:
+            self.pick(value)
+            return "break"  # don't also press the dialog's Save button
+        self._ac_close()
+        return None
+
+    def _ac_tab(self, event):
+        value = self._ac_selected()
+        if value is not None:
+            self.pick(value)
+        self._ac_close()
+        return None
+
+    def _ac_escape(self, event):
+        if self.popup:
+            self._ac_close()
+            return "break"  # close the list, not the dialog
+        return None
+
+    def pick(self, value):
+        self.delete(0, "end")
+        self.insert(0, value)
+        self.icursor("end")
+        self._ac_close()
+        self.focus_set()
+        if self.on_pick:
+            self.on_pick(value)
+
+    # ---- the list
+    def _ac_show(self, items):
+        if not items or not self.winfo_viewable():
+            return self._ac_close()
+        if self.popup is None:
+            self.popup = tk.Toplevel(self)
+            self.popup.wm_overrideredirect(True)
+            try:
+                self.popup.wm_attributes("-topmost", True)
+                if IS_MAC:  # a tooltip-style window that doesn't steal focus from the entry
+                    self.popup.tk.call("::tk::unsupported::MacWindowStyle", "style", self.popup._w,
+                                       "help", "noActivates")
+            except tk.TclError:
+                pass
+            self.listbox = tk.Listbox(self.popup, activestyle="none", exportselection=False, relief="flat",
+                                      borderwidth=0, highlightthickness=1, font=_tree_font("Treeview", "TkDefaultFont"))
+            self.listbox.pack(fill="both", expand=True)
+            self.listbox.bind("<ButtonRelease-1>", lambda e: self.pick(self.listbox.get(self.listbox.nearest(e.y))))
+            self.listbox.bind("<Motion>", self._ac_hover)
+        self.listbox.config(background=C("text_bg"), foreground=C("text_fg"), selectbackground=C("select_bg"),
+                            selectforeground=C("select_fg"), highlightbackground=C("border"),
+                            highlightcolor=C("border"))
+        self.listbox.delete(0, "end")
+        for item in items:
+            self.listbox.insert("end", item)
+        self.listbox.config(height=min(len(items), self.max_items))
+        self.popup.update_idletasks()
+        width = max(self.winfo_width(), min(420, self.listbox.winfo_reqwidth()))
+        self.popup.geometry(f"{width}x{self.listbox.winfo_reqheight()}"
+                            f"+{self.winfo_rootx()}+{self.winfo_rooty() + self.winfo_height()}")
+        self.popup.deiconify()
+        self.popup.lift()
+
+    def _ac_hover(self, event):
+        i = self.listbox.nearest(event.y)
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(i)
+
+    def _ac_close_unless_focused(self):
+        try:
+            if self.focus_get() not in (self, self.listbox):
+                self._ac_close()
+        except (KeyError, tk.TclError):  # focus is in a popup menu / another app
+            self._ac_close()
+
+    def _ac_close(self):
+        if self.popup is not None:
+            try:
+                self.popup.destroy()
+            except tk.TclError:
+                pass
+        self.popup = self.listbox = None
+
+
+class AutocompleteEntry(AutocompleteMixin, ttk.Entry):
+    def __init__(self, master, suggest=(), max_items=8, on_pick=None, **kw):
+        super().__init__(master, **kw)
+        self.setup_autocomplete(suggest, max_items, on_pick)
+
+
+class AutocompleteCombobox(AutocompleteMixin, ttk.Combobox):
+    """A drop-down you can also type into, with suggestions while typing."""
+
+    def __init__(self, master, suggest=None, max_items=8, on_pick=None, **kw):
+        super().__init__(master, **kw)
+        self.setup_autocomplete(suggest if suggest is not None else lambda t: self.cget("values"),
+                                max_items, on_pick)
+
+
+def part_summary(row, fields):
+    """'AM5 · 8 cores · 4.2 GHz' - the part's custom field values for the tables."""
+    extra = part_extra(row)
+    cat = row["category"]
+    return "  ·  ".join(t for f in fields if (not f["categories"] or cat in f["categories"])
+                        and (t := format_field(f, extra.get(f["key"]))))
+
+
+def part_values(row, columns, fields=()):
     r = dict(row)
     out = []
     for key, *_ in columns:
@@ -985,6 +1459,8 @@ def part_values(row, columns):
             v = money(r.get("price"))
         elif key == "line_total":
             v = money(r["price"] * r["quantity"]) if r.get("price") is not None else ""
+        elif key == "summary":
+            v = part_summary(r, fields)
         else:
             v = r.get(key)
         out.append("" if v is None else v)
@@ -1033,31 +1509,37 @@ class PartDialog(Dialog):
     def __init__(self, parent, app, title, initial=None):
         super().__init__(parent, title)
         self.app = app
+        self.db = db = app.db
         self.vars = {}
         body = self.body
         body.columnconfigure(1, weight=1)
         body.columnconfigure(3, weight=1)
+        initial = dict(initial) if initial else {}
+        self.extra = {k: _num_text(v) for k, v in part_extra(initial).items()}  # raw text per field key
+        self.extra_widgets = {}
 
-        def field(label, key, row, col, widget="entry", values=None):
+        def field(label, key, row, col, widget="entry", values=None, suggest=None):
             ttk.Label(body, text=label).grid(row=row, column=col, sticky="w", padx=(0, 6), pady=3)
             var = tk.StringVar()
             if widget == "combo":
                 w = ttk.Combobox(body, textvariable=var, values=values, state="readonly")
             elif widget == "combo-free":
-                w = ttk.Combobox(body, textvariable=var, values=values)
+                w = AutocompleteCombobox(body, textvariable=var, values=values)
             elif widget == "spin":
                 w = ttk.Spinbox(body, textvariable=var, from_=0, to=100000, width=8)
+            elif suggest is not None:
+                w = AutocompleteEntry(body, suggest, textvariable=var)
             else:
                 w = ttk.Entry(body, textvariable=var)
             w.grid(row=row, column=col + 1, sticky="ew", pady=3, padx=(0, 12))
             self.vars[key] = var
             return w
 
-        db = app.db
         self.cat_box = field("Category *", "category", 0, 0, "combo", CATEGORIES)
         field("Brand", "manufacturer", 0, 2, "combo-free", db.known_values("manufacturer"))
-        name_entry = field("Name *", "name", 1, 0)
-        field("Model / Part #", "model", 1, 2)
+        name_entry = field("Name *", "name", 1, 0,
+                           suggest=lambda t: db.known_values("name", self.vars["category"].get()))
+        field("Model / Part #", "model", 1, 2, suggest=lambda t: db.known_values("model"))
         field("Serial #", "serial", 2, 0)
         field("Quantity", "quantity", 2, 2, "spin")
         field("Condition", "condition", 3, 0, "combo", CONDITIONS)
@@ -1068,23 +1550,29 @@ class PartDialog(Dialog):
         field("Purchased (YYYY-MM-DD)", "purchase_date", 5, 2)
         field("Warranty until", "warranty_until", 6, 0)
 
-        ttk.Label(body, text="Specs").grid(row=7, column=0, sticky="nw", pady=3)
-        self.specs = make_text(body, height=7, width=60, wrap="word")
-        self.specs.grid(row=7, column=1, columnspan=3, sticky="nsew", pady=3)
-        ttk.Label(body, text="Notes").grid(row=8, column=0, sticky="nw", pady=3)
-        self.notes = make_text(body, height=4, width=60, wrap="word")
-        self.notes.grid(row=8, column=1, columnspan=3, sticky="nsew", pady=3)
-        body.rowconfigure(7, weight=1)
+        # Custom fields for the chosen category (Parts → Custom Fields… to change them).
+        self.extra_frame = ttk.LabelFrame(body, padding=(10, 4, 10, 8))
+        self.extra_frame.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(8, 4))
+        for c in (1, 3):
+            self.extra_frame.columnconfigure(c, weight=1)
+
+        ttk.Label(body, text="Other specs").grid(row=8, column=0, sticky="nw", pady=3)
+        self.specs = make_text(body, height=4, width=60, wrap="word")
+        self.specs.grid(row=8, column=1, columnspan=3, sticky="nsew", pady=3)
+        ttk.Label(body, text="Notes").grid(row=9, column=0, sticky="nw", pady=3)
+        self.notes = make_text(body, height=3, width=60, wrap="word")
+        self.notes.grid(row=9, column=1, columnspan=3, sticky="nsew", pady=3)
         body.rowconfigure(8, weight=1)
+        body.rowconfigure(9, weight=1)
 
         buttons = ttk.Frame(body)
-        buttons.grid(row=9, column=0, columnspan=4, sticky="e", pady=(10, 0))
+        buttons.grid(row=10, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+        ttk.Button(buttons, text="Edit Fields…", command=self.edit_fields).pack(side="left")
         ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
         ttk.Button(buttons, text="Save", command=self.on_save).pack(side="right", padx=6)
 
         defaults = {"category": "CPU", "quantity": "1", "condition": "New", "status": "In Stock",
                     "build_name": "(none)"}
-        initial = dict(initial) if initial else {}
         for key, var in self.vars.items():
             val = initial.get(key)
             if val in (None, ""):
@@ -1095,11 +1583,76 @@ class PartDialog(Dialog):
         self.specs.insert("1.0", initial.get("specs") or SPEC_TEMPLATES.get(self.vars["category"].get(), ""))
         self.notes.insert("1.0", initial.get("notes") or "")
         self.cat_box.bind("<<ComboboxSelected>>", self.on_category)
+        self.build_extra()
         bind_shortcut(self, "Return", self.on_save)
         self.run(name_entry)
 
+    # ---- custom fields
+    def read_extra(self):
+        """Remember what's typed in the field boxes (before rebuilding them)."""
+        for key, (kind, widgets) in self.extra_widgets.items():
+            if kind == "size":
+                num = widgets[0].get().strip()
+                self.extra[key] = f"{num} {widgets[1].get()}" if num else ""
+            else:
+                self.extra[key] = widgets[0].get().strip()
+
+    def build_extra(self):
+        for w in self.extra_frame.winfo_children():
+            w.destroy()
+        self.extra_widgets = {}
+        cat = self.vars["category"].get()
+        defs = self.db.fields_for(cat)
+        self.extra_frame.config(text=f"{cat} details")
+        if not defs:
+            ttk.Label(self.extra_frame, text=f"No fields for {cat} yet. Use “Edit Fields…” to add some.",
+                      foreground=C("muted")).grid(row=0, column=0, columnspan=4, sticky="w")
+        for i, f in enumerate(defs):
+            row, col = divmod(i, 2)
+            col *= 2
+            ttk.Label(self.extra_frame, text=f["label"]).grid(row=row, column=col, sticky="w", padx=(0, 6), pady=3)
+            cell = ttk.Frame(self.extra_frame)
+            cell.grid(row=row, column=col + 1, sticky="ew", pady=3, padx=(0, 12))
+            cell.columnconfigure(0, weight=1)
+            value = self.extra.get(f["key"], "")
+            used = lambda t, k=f["key"]: self.db.field_values(k)
+            if f["type"] == "choice":
+                options = list(f["options"])
+                options += [v for v in self.db.field_values(f["key"]) if v not in options]
+                w = AutocompleteCombobox(cell, values=options)
+                w.insert(0, value)
+                widgets = (w,)
+            elif f["type"] == "size":
+                size = parse_size(value)
+                num, unit = size.split() if size else (value, "GB")
+                w = ttk.Entry(cell, width=8)
+                w.insert(0, num)
+                unit_box = ttk.Combobox(cell, values=SIZE_UNITS, state="readonly", width=5)
+                unit_box.set(unit)
+                unit_box.grid(row=0, column=1, padx=(4, 0))
+                widgets = (w, unit_box)
+            elif f["type"] == "number":
+                w = AutocompleteEntry(cell, used)
+                w.insert(0, value)
+                if f.get("unit"):
+                    ttk.Label(cell, text=f["unit"], foreground=C("muted")).grid(row=0, column=1, padx=(6, 0))
+                widgets = (w,)
+            else:
+                w = AutocompleteEntry(cell, used)
+                w.insert(0, value)
+                widgets = (w,)
+            w.grid(row=0, column=0, sticky="ew")
+            self.extra_widgets[f["key"]] = (f["type"], widgets)
+
+    def edit_fields(self):
+        self.read_extra()
+        FieldManager(self, self.app, self.vars["category"].get())
+        self.build_extra()
+
     def on_category(self, _event=None):
-        """Swap in the spec template if the specs box is empty or still an untouched template."""
+        self.read_extra()
+        self.build_extra()
+        # Swap in the spec template if the specs box is empty or still an untouched template.
         current = self.specs.get("1.0", "end").strip()
         if not current or current in (t.strip() for t in SPEC_TEMPLATES.values()):
             self.specs.delete("1.0", "end")
@@ -1122,10 +1675,216 @@ class PartDialog(Dialog):
         for key in ("purchase_date", "warranty_until"):
             if not _valid_date(data[key]):
                 return messagebox.showerror("Bad date", "Dates must look like 2026-12-07.", parent=self)
+
+        self.read_extra()
+        all_defs = {f["key"]: f for f in self.db.fields()}
+        here = {f["key"] for f in self.db.fields_for(data["category"])}
+        extra = {}
+        for key, raw in self.extra.items():
+            if key in all_defs and key not in here:
+                continue  # a field of the old category, after changing the category
+            if key not in all_defs:
+                extra[key] = raw  # field was removed: keep the value in case it comes back
+                continue
+            value, err = normalize_field(all_defs[key], raw)
+            if err:
+                return messagebox.showerror("Check the details", err, parent=self)
+            if value != "":
+                extra[key] = value
+        data["extra"] = extra
         build = self.app.db.build_by_name(data.pop("build_name"))
         data["build_id"] = build["id"] if build else None
 
         self.result = data
+        self.destroy()
+
+
+class FieldManager(Dialog):
+    """Parts → Custom Fields…: add, change, remove and reorder the extra fields parts can have."""
+
+    COLUMNS = [("label", "Field", 140, "w"), ("type", "Type", 110, "w"), ("detail", "Unit / Choices", 220, "w"),
+               ("categories", "Categories", 220, "w")]
+
+    def __init__(self, parent, app, category=None):
+        super().__init__(parent, "Custom Fields")
+        self.app, self.db = app, app.db
+        self.geometry("780x440")
+        body = self.body
+        ttk.Label(body, text="Extra details you can fill in for each kind of part. They show in the part's "
+                             "form, the details panel and the Key Specs column, and sync to your other computers.",
+                  foreground=C("muted"), wraplength=740, justify="left").pack(anchor="w", pady=(0, 8))
+        top = ttk.Frame(body)
+        top.pack(fill="x", pady=(0, 6))
+        ttk.Label(top, text="Show fields for:").pack(side="left")
+        self.filter = tk.StringVar(value=category or "All categories")
+        box = ttk.Combobox(top, textvariable=self.filter, values=["All categories", *CATEGORIES],
+                           state="readonly", width=16)
+        box.pack(side="left", padx=6)
+        box.bind("<<ComboboxSelected>>", lambda e: self.reload())
+        frame, self.tree = make_tree(body, self.COLUMNS)
+        frame.pack(fill="both", expand=True)
+        self.tree.configure(selectmode="browse")
+        self.tree.bind("<Double-1>", lambda e: self.edit())
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="+ Add Field…", command=self.add,
+                   style="Accent.TButton" if app.sv_ttk else "TButton").pack(side="left")
+        ttk.Button(buttons, text="Edit…", command=self.edit).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Remove", command=self.remove).pack(side="left")
+        ttk.Button(buttons, text="▲", width=3, command=lambda: self.move(-1)).pack(side="left", padx=(12, 2))
+        ttk.Button(buttons, text="▼", width=3, command=lambda: self.move(1)).pack(side="left")
+        ttk.Button(buttons, text="Close", command=self.destroy).pack(side="right")
+        self.reload()
+        self.run(self.tree)
+
+    def visible(self):
+        cat = self.filter.get()
+        return [f for f in self.db.fields()
+                if cat == "All categories" or not f["categories"] or cat in f["categories"]]
+
+    def reload(self, select=None):
+        self.tree.delete(*self.tree.get_children())
+        for f in self.visible():
+            detail = (f.get("unit") or "") if f["type"] == "number" else \
+                ", ".join(f["options"]) if f["type"] == "choice" else "MB / GB / TB" if f["type"] == "size" else ""
+            cats = ", ".join(f["categories"]) or "All categories"
+            self.tree.insert("", "end", iid=f["key"], values=(f["label"], FIELD_TYPES[f["type"]], detail, cats))
+        fit_all_columns(self.tree)
+        if select and self.tree.exists(select):
+            self.tree.selection_set(select)
+            self.tree.see(select)
+
+    def selected(self):
+        sel = self.tree.selection()
+        return next((f for f in self.db.fields() if sel and f["key"] == sel[0]), None)
+
+    def save(self, defs, select=None):
+        self.db.set_fields(defs)
+        self.app.data_changed()
+        self.reload(select)
+
+    def add(self):
+        cat = self.filter.get()
+        f = FieldEditor(self, None, [] if cat == "All categories" else [cat]).result
+        if f:
+            taken = {x["key"] for x in self.db.fields()}
+            base = re.sub(r"[^a-z0-9]+", "_", f["label"].lower()).strip("_") or "field"
+            key, n = base, 2
+            while key in taken:
+                key, n = f"{base}_{n}", n + 1
+            f["key"] = key
+            self.save([*self.db.fields(), f], key)
+
+    def edit(self):
+        f = self.selected()
+        if f is None:
+            return
+        new = FieldEditor(self, f).result
+        if new:
+            self.save([{**new, "key": f["key"]} if x["key"] == f["key"] else x for x in self.db.fields()], f["key"])
+
+    def remove(self):
+        f = self.selected()
+        if f and messagebox.askyesno(
+                "Remove field", f"Remove the field “{f['label']}”?\n\nValues you've already entered are kept "
+                                "(hidden). Adding a field with the same name brings them back.", parent=self):
+            self.save([x for x in self.db.fields() if x["key"] != f["key"]])
+
+    def move(self, step):
+        f = self.selected()
+        if f is None:
+            return
+        defs = self.db.fields()
+        visible = [x["key"] for x in self.visible()]
+        i = visible.index(f["key"])
+        if not 0 <= i + step < len(visible):
+            return
+        other = visible[i + step]
+        a, b = (next(n for n, x in enumerate(defs) if x["key"] == k) for k in (f["key"], other))
+        defs = list(defs)
+        defs[a], defs[b] = defs[b], defs[a]
+        self.save(defs, f["key"])
+
+
+class FieldEditor(Dialog):
+    """Add or change one custom field."""
+
+    def __init__(self, parent, field=None, categories=None):
+        super().__init__(parent, "Edit Field" if field else "Add Field")
+        field = field or {"label": "", "type": "text", "unit": "", "options": [], "categories": categories or []}
+        body = self.body
+        body.columnconfigure(1, weight=1)
+        ttk.Label(body, text="Name *").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 8))
+        self.label = tk.StringVar(value=field["label"])
+        name = ttk.Entry(body, textvariable=self.label, width=30)
+        name.grid(row=0, column=1, sticky="ew", pady=3)
+        ttk.Label(body, text="Type").grid(row=1, column=0, sticky="w", pady=3)
+        self.kind = tk.StringVar(value=FIELD_TYPES[field["type"]])
+        kind = ttk.Combobox(body, textvariable=self.kind, values=list(FIELD_TYPES.values()), state="readonly")
+        kind.grid(row=1, column=1, sticky="ew", pady=3)
+        kind.bind("<<ComboboxSelected>>", lambda e: self.update_state())
+        ttk.Label(body, text="Unit").grid(row=2, column=0, sticky="w", pady=3)
+        self.unit = tk.StringVar(value=field.get("unit") or "")
+        self.unit_entry = ttk.Entry(body, textvariable=self.unit, width=12)
+        self.unit_entry.grid(row=2, column=1, sticky="w", pady=3)
+        ttk.Label(body, text="Choices").grid(row=3, column=0, sticky="nw", pady=3)
+        self.options = make_text(body, height=5, width=30, wrap="none")
+        self.options.insert("1.0", "\n".join(field["options"]))
+        self.options.grid(row=3, column=1, sticky="nsew", pady=3)
+        self.hint = ttk.Label(body, foreground=C("muted"), wraplength=360, justify="left")
+        self.hint.grid(row=4, column=1, sticky="w")
+
+        cats = ttk.LabelFrame(body, text="Show this field for", padding=8)
+        cats.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.all_cats = tk.BooleanVar(value=not field["categories"])
+        ttk.Checkbutton(cats, text="Every category", variable=self.all_cats,
+                        command=self.update_state).grid(row=0, column=0, columnspan=3, sticky="w")
+        self.cat_vars, self.cat_checks = {}, []
+        for i, c in enumerate(CATEGORIES):
+            v = tk.BooleanVar(value=c in field["categories"])
+            cb = ttk.Checkbutton(cats, text=c, variable=v)
+            cb.grid(row=1 + i // 3, column=i % 3, sticky="w", padx=(0, 14))
+            self.cat_vars[c] = v
+            self.cat_checks.append(cb)
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=6, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="Save", command=self.on_save).pack(side="right", padx=6)
+        self.update_state()
+        self.run(name)
+
+    def type_key(self):
+        return next(k for k, v in FIELD_TYPES.items() if v == self.kind.get())
+
+    def update_state(self):
+        kind = self.type_key()
+        self.unit_entry.config(state="normal" if kind == "number" else "disabled")
+        self.options.config(state="normal" if kind == "choice" else "disabled",
+                            background=C("text_bg") if kind == "choice" else
+                            ttk.Style().lookup("Treeview", "background") or C("text_bg"))
+        self.hint.config(text={
+            "text": "Any text. Suggests values you've used before as you type.",
+            "number": "A number, e.g. 8 cores or 4.2 GHz. The unit is shown after it.",
+            "choice": "One choice per line. You can still type something that isn't listed.",
+            "size": "A number with MB, GB or TB, e.g. 2 TB.",
+        }[kind])
+        for cb in self.cat_checks:
+            cb.config(state="disabled" if self.all_cats.get() else "normal")
+
+    def on_save(self):
+        label = self.label.get().strip()
+        if not label:
+            return messagebox.showerror("Missing name", "Give the field a name.", parent=self)
+        cats = [] if self.all_cats.get() else [c for c, v in self.cat_vars.items() if v.get()]
+        if not self.all_cats.get() and not cats:
+            return messagebox.showerror("No category", "Pick at least one category.", parent=self)
+        kind = self.type_key()
+        options = [o.strip() for o in self.options.get("1.0", "end").splitlines() if o.strip()]
+        if kind == "choice" and not options:
+            return messagebox.showerror("No choices", "Enter at least one choice (one per line).", parent=self)
+        self.result = {"label": label, "type": kind, "unit": self.unit.get().strip() if kind == "number" else "",
+                       "options": options if kind == "choice" else [], "categories": cats}
         self.destroy()
 
 
@@ -1338,7 +2097,7 @@ class PartPicker(Dialog):
         self.tree.delete(*self.tree.get_children())
         rows = [r for r in self.db.search(self.search.get().strip(), build=F_NONE) if r["status"] != "Sold"]
         for r in sorted(rows, key=cat_order):
-            self.tree.insert("", "end", iid=str(r["id"]), values=part_values(r, BUILD_COLUMNS[:6]))
+            self.tree.insert("", "end", iid=str(r["id"]), values=part_values(r, BUILD_COLUMNS[:6], self.db.fields()))
 
     def on_ok(self):
         self.result = [int(i) for i in self.tree.selection()]
@@ -1363,7 +2122,7 @@ class BuildListView(ttk.Frame):
         self.total_lbl = ttk.Label(self, font=("Segoe UI", 11, "bold"))
         self.total_lbl.pack(anchor="e", pady=(6, 0))
 
-    def show(self, name, description, notes, rows, ids=None):
+    def show(self, name, description, notes, rows, ids=None, fields=()):
         self.title_lbl.config(text=name)
         text = description or ""
         if notes:
@@ -1374,7 +2133,7 @@ class BuildListView(ttk.Frame):
         for i, r in enumerate(rows):
             tags = ("faulty",) if r["condition"] == "Faulty" or r["status"] == "RMA" else ()
             self.tree.insert("", "end", iid=str(ids[i]) if ids else None,
-                             values=part_values(r, BUILD_COLUMNS), tags=tags)
+                             values=part_values(r, BUILD_COLUMNS, fields), tags=tags)
         units, total, missing = build_summary(rows)
         if not rows:
             self.check_lbl.config(text="This build has no parts yet.", foreground=C("muted"))
@@ -1421,7 +2180,7 @@ class BuildWindow(tk.Toplevel):
         self.name = b["name"]
         self.title(f"Build – {b['name']}")
         rows = self.db.build_parts(self.build_id)
-        self.view.show(b["name"], b["description"], b["notes"], rows, [r["id"] for r in rows])
+        self.view.show(b["name"], b["description"], b["notes"], rows, [r["id"] for r in rows], self.db.fields())
 
     def selected(self):
         return [int(i) for i in self.view.tree.selection()]
@@ -1486,8 +2245,10 @@ class BuildFileViewer(tk.Toplevel):
         ttk.Button(bar, text="Import into My Inventory", command=self.import_it).pack(side="right", padx=4)
         view = BuildListView(self)
         view.pack(fill="both", expand=True)
+        have = {f["key"] for f in app.db.fields()}
+        fields = [*app.db.fields(), *(f for f in clean_fields(data.get("fields")) if f["key"] not in have)]
         view.show(str(data.get("name") or "Untitled build"), str(data.get("description") or ""),
-                  str(data.get("notes") or ""), sorted(data["parts"], key=cat_order))
+                  str(data.get("notes") or ""), sorted(data["parts"], key=cat_order), fields=fields)
 
     def import_it(self):
         if not messagebox.askyesno(
@@ -1512,6 +2273,7 @@ class App(tk.Tk):
         self.sort_col, self.sort_desc = None, False
         self.rows = []
         self.build_windows = {}
+        self._suggestions = None
         self.sync_results = queue.Queue()
         self.sync_thread = None
         self.sync_again = False
@@ -1588,6 +2350,8 @@ class App(tk.Tk):
         m.add_command(label="Delete Part(s)", accelerator="Del", command=self.delete_parts)
         m.add_separator()
         m.add_command(label="Remove Selected from Their Build", command=lambda: self.assign_selected(None))
+        m.add_separator()
+        m.add_command(label="Custom Fields…", command=self.manage_fields)
         menubar.add_cascade(label="Parts", menu=m)
 
         self.builds_menu = tk.Menu(menubar, tearoff=0, postcommand=self._fill_builds_menu)
@@ -1689,7 +2453,8 @@ class App(tk.Tk):
         bar.pack(fill="x")
 
         ttk.Label(bar, text="Search:").pack(side="left")
-        self.search_entry = ttk.Entry(bar, textvariable=self.search_var, width=18)
+        self.search_entry = AutocompleteEntry(bar, self.search_suggestions, max_items=10,
+                                              textvariable=self.search_var, width=22)
         self.search_entry.pack(side="left", padx=(4, 10))
 
         def combo(label, var, values, width):
@@ -1739,6 +2504,7 @@ class App(tk.Tk):
     # ---- data <-> view
     def data_changed(self, select_id=None):
         """Call after anything in the database changes: refreshes every open window."""
+        self._suggestions = None
         names = [b["name"] for b in self.db.builds()]
         self.build_combo.config(values=[F_ALL, F_NONE, F_ANY, *names])
         if self.build_var.get() not in (F_ALL, F_NONE, F_ANY, *names):
@@ -1746,6 +2512,25 @@ class App(tk.Tk):
         self.refresh(select_id)
         for w in list(self.build_windows.values()):
             w.reload()
+
+    def search_suggestions(self, text):
+        """Everything worth searching for: names, brands, models, builds, locations, field values…"""
+        if self._suggestions is None:
+            db, seen = self.db, {}
+            for col in ("name", "manufacturer", "model", "location", "category"):
+                for v in db.known_values(col):
+                    seen.setdefault(str(v).lower(), str(v))
+            for b in db.builds():
+                seen.setdefault(b["name"].lower(), b["name"])
+            for (raw,) in db.conn.execute("SELECT extra FROM parts WHERE extra != '{}'"):
+                for v in part_extra({"extra": raw}).values():
+                    if isinstance(v, str):
+                        seen.setdefault(v.lower(), v)
+            self._suggestions = sorted(seen.values(), key=str.lower)
+        return self._suggestions
+
+    def manage_fields(self):
+        FieldManager(self, self, None)
 
     def clear_filters(self):
         self.cat_var.set("All")
@@ -1757,9 +2542,10 @@ class App(tk.Tk):
         keep = select_id if select_id is not None else (self.selected_ids() or [None])[0]
         self.rows = self.db.search(self.search_var.get().strip(), self.cat_var.get(),
                                    self.status_var.get(), self.build_var.get())
+        fields = self.db.fields()
         if self.sort_col:
             def keyfn(r):
-                v = r[self.sort_col]
+                v = part_summary(r, fields) if self.sort_col == "summary" else r[self.sort_col]
                 return (v is None or v == "", v if isinstance(v, (int, float)) else str(v or "").lower())
             self.rows = sorted(self.rows, key=keyfn, reverse=self.sort_desc)
 
@@ -1770,7 +2556,7 @@ class App(tk.Tk):
                 tags = ("faulty",)
             elif r["status"] == "Sold":
                 tags = ("gone",)
-            values = part_values(r, MAIN_COLUMNS)
+            values = part_values(r, MAIN_COLUMNS, fields)
             self.tree.insert("", "end", iid=str(r["id"]), values=values, tags=tags)
 
         if keep is not None and self.tree.exists(str(keep)):
@@ -1799,8 +2585,17 @@ class App(tk.Tk):
             self.detail.insert("end", f"{r['manufacturer']} {r['name']}".strip() + "\n", "h")
             self.detail.insert("end", "Build: ", "k")
             self.detail.insert("end", (r["build_name"] or "not in a build (spare)") + "\n")
-            for label, key in [("Category", "category"), ("Model", "model"), ("Serial", "serial"),
-                               ("Quantity", "quantity"), ("Condition", "condition"),
+            for label, key in [("Category", "category"), ("Model", "model"), ("Serial", "serial")]:
+                if r[key] not in (None, ""):
+                    self.detail.insert("end", f"{label}: ", "k")
+                    self.detail.insert("end", f"{r[key]}\n")
+            extra = part_extra(r)
+            for f in self.db.fields_for(r["category"]):
+                text = format_field(f, extra.get(f["key"]), with_label=True)
+                if text:
+                    self.detail.insert("end", f"{f['label']}: ", "k")
+                    self.detail.insert("end", f"{text}\n")
+            for label, key in [("Quantity", "quantity"), ("Condition", "condition"),
                                ("Status", "status"), ("Location", "location"),
                                ("Purchased", "purchase_date"), ("Warranty until", "warranty_until"),
                                ("Last updated", "updated_at")]:
@@ -1814,7 +2609,7 @@ class App(tk.Tk):
                 left = (date.fromisoformat(r["warranty_until"]) - date.today()).days
                 self.detail.insert("end", f"  → {f'{left} days of warranty left' if left >= 0 else 'warranty expired'}\n")
             if r["specs"]:
-                self.detail.insert("end", "\nSpecs\n", "k")
+                self.detail.insert("end", "\nOther specs\n", "k")
                 self.detail.insert("end", r["specs"] + "\n")
             if r["notes"]:
                 self.detail.insert("end", "\nNotes\n", "k")
@@ -2021,7 +2816,7 @@ class App(tk.Tk):
                 if kind == "ok":
                     self.db.set_setting("sync_last", datetime.now().strftime("%H:%M"))
                     self.db.set_setting("sync_error", "")
-                    if value["received"] or value["deleted"]:
+                    if value["received"] or value["deleted"] or value.get("fields") == "received":
                         self.data_changed()
                 else:
                     self.db.set_setting("sync_error", value)
@@ -2140,6 +2935,10 @@ class App(tk.Tk):
             "on each computer and enter its address and token.\n"
             "• Builds and the parts in them then stay the same everywhere. Spare parts stay on each "
             "computer. F5 or clicking the sync status syncs right away.\n\n"
+            "Custom fields\n"
+            "• Each kind of part has its own detail fields (socket, cores, capacity, DIMM/SODIMM…). "
+            "Parts → Custom Fields… to add or change them. They show in the Key Specs column.\n"
+            "• Boxes suggest what you've typed before: ↑/↓ then Enter, or click.\n\n"
             "Tables\n"
             "• Drag a column's edge to resize it; double-click the edge to fit it to its contents. "
             "View → Fit Columns to Contents does every column.\n"
