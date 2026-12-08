@@ -8,6 +8,7 @@ A desktop app for keeping track of your PC hardware and the builds it goes into.
 - Import and export your parts as CSV.
 - **Sync builds between computers** (for example a desktop and a MacBook) through a small server you run in Docker or on Unraid.
 - **Custom fields** for each kind of part, for example socket, cores and clock speeds for CPUs, PCIe or MXM for GPUs, DIMM or SODIMM and capacity for RAM, and capacity and form factor for drives. A set of common fields comes built in. Add your own under **Parts → Custom Fields…** (text, number with a unit, choice list, or size in MB/GB/TB). They show in a **Key Specs** column, and you can search them.
+- **Choose what search looks in:** the button next to the search box picks the fields (name, brand, model, serial, location, build, notes, any custom field…). Every word you type has to match, so `am5 ddr5` narrows things down.
 - **Autocomplete** while typing: the search box suggests names, brands, models, builds and field values, and the part form suggests values you've used before. Use ↑/↓ and Enter, or click.
 - Light and dark mode (**View → Appearance**). By default it follows your system setting.
 - Tables work like Excel: drag a column edge to resize it, or double-click the edge to fit the column to its contents. Widths are remembered.

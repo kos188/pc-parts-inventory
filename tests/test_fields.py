@@ -76,6 +76,28 @@ class TestFieldStorage(unittest.TestCase):
         self.assertEqual(app.part_summary(self.db.get(pid), self.db.fields()), "AM5  ·  8 cores")
         self.assertEqual(self.db.field_values("socket"), ["AM5"])
 
+    def test_choose_search_fields(self):
+        cpu = self.db.save({**part("Ryzen 7 9800X3D", notes="bought used from a friend"),
+                            "extra": {"socket": "AM5", "boost_clock": 5.2}})
+        ram = self.db.save({**part("Trident Z5", "RAM", manufacturer="G.Skill"),
+                            "extra": {"ram_type": "DDR5", "ram_module": "DIMM"}})
+        ids = lambda text: [r["id"] for r in self.db.search(text)]
+        self.assertEqual(ids("am5"), [cpu])
+        self.assertEqual(ids("5.2 ghz"), [cpu])  # formatted value with its unit
+        self.assertEqual(ids("ryzen am5"), [cpu])  # every word has to match somewhere
+        self.assertEqual(ids("ryzen ddr5"), [])
+        self.assertEqual(ids("friend"), [cpu])
+        self.db.set_search_in({"name", "manufacturer", "model"})
+        self.assertEqual(ids("am5"), [])
+        self.assertEqual(ids("friend"), [])
+        self.assertEqual(ids("g.skill"), [ram])
+        self.db.set_search_in({"field:ram_type"})
+        self.assertEqual(ids("ddr5"), [ram])
+        self.assertEqual(ids("dimm"), [])  # module type isn't ticked
+        self.db.set_search_in(set())  # everything again
+        self.assertIsNone(self.db.search_in())
+        self.assertEqual(ids("dimm"), [ram])
+
     def test_old_spec_lines_move_into_fields(self):
         path = self.tmp / "old.db"
         c = sqlite3.connect(path)

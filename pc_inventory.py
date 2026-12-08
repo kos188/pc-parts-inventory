@@ -57,6 +57,11 @@ CORE_PARTS = ["CPU", "Motherboard", "RAM", "Storage", "PSU", "Case"]
 CONDITIONS = ["New", "Like New", "Used", "Refurbished", "Faulty"]
 STATUSES = ["In Stock", "Installed", "Reserved", "For Sale", "Sold", "RMA"]
 
+# What the search box can look in (custom fields are added as "field:<key>").
+SEARCH_COLUMNS = [("name", "Name"), ("manufacturer", "Brand"), ("model", "Model / Part #"), ("serial", "Serial #"),
+                  ("category", "Category"), ("location", "Location"), ("build", "Build"),
+                  ("specs", "Other specs"), ("notes", "Notes")]
+
 # Build filter choices (besides individual build names)
 F_ALL = "All parts"
 F_NONE = "Not in a build"
@@ -483,15 +488,39 @@ class Inventory:
         return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     # ---- parts
-    def search(self, text="", category="All", status="All", build=F_ALL):
+    def search_in(self):
+        """The fields the search box looks in (None = everything). Set with set_search_in."""
+        try:
+            keys = json.loads(self.setting("search_in", "null"))
+        except ValueError:
+            return None
+        return set(keys) if isinstance(keys, list) and keys else None
+
+    def set_search_in(self, keys):
+        self.set_setting("search_in", json.dumps(sorted(keys) if keys else None))
+
+    def search_texts(self, row, keys=None):
+        """The pieces of text a part can be found by, limited to the chosen fields."""
+        out = []
+        for key, _ in SEARCH_COLUMNS:
+            if keys is None or key in keys:
+                v = row["build_name"] if key == "build" else row[key]
+                if v not in (None, ""):
+                    out.append(str(v))
+        defs = {f["key"]: f for f in self.fields()}
+        for k, v in part_extra(row).items():
+            if keys is None or f"field:{k}" in keys:
+                out.append(_num_text(v))
+                if k in defs:
+                    out.append(format_field(defs[k], v))
+        return out
+
+    def search(self, text="", category="All", status="All", build=F_ALL, search_in="saved"):
+        """Parts matching the filters. Every word of text must appear in one of the searched fields."""
+        if search_in == "saved":
+            search_in = self.search_in()
         sql = self.PART_SELECT + " WHERE 1=1"
         args = []
-        if text:
-            like = f"%{text}%"
-            sql += (" AND (p.name LIKE ? OR p.manufacturer LIKE ? OR p.model LIKE ? OR p.serial LIKE ?"
-                    " OR p.location LIKE ? OR p.specs LIKE ? OR p.notes LIKE ? OR b.name LIKE ?"
-                    " OR p.category LIKE ? OR p.extra LIKE ?)")
-            args += [like] * 10
         if category != "All":
             sql += " AND p.category = ?"
             args.append(category)
@@ -505,7 +534,14 @@ class Inventory:
         elif build != F_ALL:
             sql += " AND b.name = ?"
             args.append(build)
-        return self.conn.execute(sql + " ORDER BY p.category, p.manufacturer, p.name", args).fetchall()
+        rows = self.conn.execute(sql + " ORDER BY p.category, p.manufacturer, p.name", args).fetchall()
+        words = text.casefold().split()
+        if words:
+            def hit(r):
+                hay = "\n".join(self.search_texts(r, search_in)).casefold()
+                return all(w in hay for w in words)
+            rows = [r for r in rows if hit(r)]
+        return rows
 
     def get(self, part_id):
         return self.conn.execute(self.PART_SELECT + " WHERE p.id = ?", (part_id,)).fetchone()
@@ -1699,6 +1735,66 @@ class PartDialog(Dialog):
         self.destroy()
 
 
+class SearchFieldsDialog(Dialog):
+    """Pick which fields the search box looks in. result = set of keys, empty set = everything."""
+
+    def __init__(self, parent, db):
+        super().__init__(parent, "Search In")
+        body = self.body
+        current = db.search_in()
+        self.vars = {}
+
+        def box(frame, key, label, row, col):
+            v = tk.BooleanVar(value=current is None or key in current)
+            ttk.Checkbutton(frame, text=label, variable=v).grid(row=row, column=col, sticky="w", padx=(0, 16), pady=1)
+            self.vars[key] = v
+
+        ttk.Label(body, text="Search looks for your words in the ticked fields.",
+                  foreground=C("muted")).pack(anchor="w", pady=(0, 8))
+        main = ttk.LabelFrame(body, text="Part details", padding=8)
+        main.pack(fill="x")
+        for i, (key, label) in enumerate(SEARCH_COLUMNS):
+            box(main, key, label, i // 3, i % 3)
+        custom = ttk.LabelFrame(body, text="Custom fields", padding=8)
+        custom.pack(fill="x", pady=(8, 0))
+        labels = {}
+        for f in db.fields():
+            labels.setdefault(f["label"], []).append(f)
+        for i, f in enumerate(db.fields()):
+            label = f["label"]
+            if len(labels[label]) > 1:  # e.g. several "Form factor" fields: say which is which
+                label += f" ({', '.join(f['categories'][:2]) or 'all'})"
+            box(custom, f"field:{f['key']}", label, i // 3, i % 3)
+        if not db.fields():
+            ttk.Label(custom, text="(none yet)", foreground=C("muted")).grid(row=0, column=0, sticky="w")
+
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(12, 0))
+        ttk.Button(buttons, text="All", command=lambda: self.set_all(True)).pack(side="left")
+        ttk.Button(buttons, text="Just Names", command=self.just_names).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="OK", command=self.on_ok,
+                   style="Accent.TButton" if getattr(parent, "sv_ttk", None) else "TButton").pack(side="right", padx=6)
+        self.bind("<Return>", lambda e: self.on_ok())
+        self.run()
+
+    def set_all(self, value):
+        for v in self.vars.values():
+            v.set(value)
+
+    def just_names(self):
+        self.set_all(False)
+        for key in ("name", "manufacturer", "model"):
+            self.vars[key].set(True)
+
+    def on_ok(self):
+        chosen = {k for k, v in self.vars.items() if v.get()}
+        if not chosen:
+            return messagebox.showerror("Search In", "Tick at least one field.", parent=self)
+        self.result = set() if len(chosen) == len(self.vars) else chosen
+        self.destroy()
+
+
 class FieldManager(Dialog):
     """Parts → Custom Fields…: add, change, remove and reorder the extra fields parts can have."""
 
@@ -2451,20 +2547,25 @@ class App(tk.Tk):
     def _build_toolbar(self):
         bar = ttk.Frame(self, padding=(10, 8))
         bar.pack(fill="x")
+        # The action buttons go in first so they always get their space; the filters shrink instead.
+        actions = ttk.Frame(bar)
+        actions.pack(side="right")
 
         ttk.Label(bar, text="Search:").pack(side="left")
         self.search_entry = AutocompleteEntry(bar, self.search_suggestions, max_items=10,
-                                              textvariable=self.search_var, width=22)
-        self.search_entry.pack(side="left", padx=(4, 10))
+                                              textvariable=self.search_var, width=16)
+        self.search_entry.pack(side="left", padx=(4, 2))
+        self.search_in_btn = ttk.Button(bar, text=self.search_in_label(), command=self.choose_search_fields)
+        self.search_in_btn.pack(side="left", padx=(0, 8))
 
         def combo(label, var, values, width):
             ttk.Label(bar, text=label).pack(side="left")
             c = ttk.Combobox(bar, textvariable=var, values=values, state="readonly", width=width)
-            c.pack(side="left", padx=(4, 10))
+            c.pack(side="left", padx=(4, 8))
             c.bind("<<ComboboxSelected>>", lambda e: self.refresh())
             return c
 
-        self.build_combo = combo("Build:", self.build_var, [], 14)
+        self.build_combo = combo("Build:", self.build_var, [], 12)
         combo("Category:", self.cat_var, ["All", *CATEGORIES], 9)
         combo("Status:", self.status_var, ["All", *STATUSES], 7)
 
@@ -2476,7 +2577,7 @@ class App(tk.Tk):
             accent = "TButton"
         for text, cmd, st in [("Delete", self.delete_parts, "TButton"), ("Edit", self.edit_part, "TButton"),
                               ("+ Add Part", self.add_part, accent), ("+ New Build", self.new_build, accent)]:
-            ttk.Button(bar, text=text, command=cmd, style=st).pack(side="right", padx=2)
+            ttk.Button(actions, text=text, command=cmd, style=st).pack(side="right", padx=2)
 
     def _build_table(self):
         self.paned = ttk.PanedWindow(self, orient="horizontal")
@@ -2505,6 +2606,8 @@ class App(tk.Tk):
     def data_changed(self, select_id=None):
         """Call after anything in the database changes: refreshes every open window."""
         self._suggestions = None
+        if hasattr(self, "search_in_btn"):
+            self.search_in_btn.config(text=self.search_in_label())
         names = [b["name"] for b in self.db.builds()]
         self.build_combo.config(values=[F_ALL, F_NONE, F_ANY, *names])
         if self.build_var.get() not in (F_ALL, F_NONE, F_ANY, *names):
@@ -2516,18 +2619,37 @@ class App(tk.Tk):
     def search_suggestions(self, text):
         """Everything worth searching for: names, brands, models, builds, locations, field values…"""
         if self._suggestions is None:
-            db, seen = self.db, {}
-            for col in ("name", "manufacturer", "model", "location", "category"):
-                for v in db.known_values(col):
-                    seen.setdefault(str(v).lower(), str(v))
-            for b in db.builds():
-                seen.setdefault(b["name"].lower(), b["name"])
+            db, seen, keys = self.db, {}, self.db.search_in()
+            for col in ("name", "manufacturer", "model", "location", "category", "serial"):
+                if keys is None or col in keys:
+                    for v in db.known_values(col):
+                        seen.setdefault(str(v).lower(), str(v))
+            if keys is None or "build" in keys:
+                for b in db.builds():
+                    seen.setdefault(b["name"].lower(), b["name"])
             for (raw,) in db.conn.execute("SELECT extra FROM parts WHERE extra != '{}'"):
-                for v in part_extra({"extra": raw}).values():
-                    if isinstance(v, str):
+                for k, v in part_extra({"extra": raw}).items():
+                    if isinstance(v, str) and (keys is None or f"field:{k}" in keys):
                         seen.setdefault(v.lower(), v)
             self._suggestions = sorted(seen.values(), key=str.lower)
         return self._suggestions
+
+    def search_in_label(self):
+        keys = self.db.search_in()
+        if keys is None:
+            return "All fields ▾"
+        names = dict(SEARCH_COLUMNS) | {f"field:{f['key']}": f["label"] for f in self.db.fields()}
+        chosen = [names[k] for k in keys if k in names]
+        text = chosen[0] if len(chosen) == 1 else f"{len(chosen)} fields"
+        return f"{text or 'Nothing'} ▾"
+
+    def choose_search_fields(self):
+        keys = SearchFieldsDialog(self, self.db).result
+        if keys is not None:
+            self.db.set_search_in(keys)
+            self.search_in_btn.config(text=self.search_in_label())
+            self._suggestions = None
+            self.refresh()
 
     def manage_fields(self):
         FieldManager(self, self, None)
@@ -2923,6 +3045,8 @@ class App(tk.Tk):
             "• Add every part you own with “+ Add Part”.\n"
             "• Right-click parts to add them to a build or take them out.\n\n"
             "Finding parts\n"
+            "• The button next to the search box picks which fields search looks in. "
+            "Every word you type must match.\n"
             "• View menu (or the Build box): all parts, spare parts not in any build, "
             "or the parts in one build.\n\n"
             "Builds\n"
