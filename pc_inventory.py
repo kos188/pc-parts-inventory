@@ -22,10 +22,12 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import pc_scan
+
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
 
-APP_VERSION = "1.2.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
+APP_VERSION = "1.3.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
 UPDATE_REPO = "kos188/pc-parts-inventory"
 
 
@@ -307,6 +309,65 @@ def clean_part(row):
 
 def new_uid():
     return str(uuid.uuid4())
+
+
+# ---- Scan This PC: every scanned part becomes a list of rows you check, edit or untick before adding it.
+SCAN_BASIC = [("manufacturer", "Brand"), ("name", "Name"), ("model", "Model / Part #"),
+              ("serial", "Serial # (one per unit)"), ("quantity", "Quantity")]
+SCAN_REQUIRED = {"name", "quantity"}  # rows that can't be unticked
+
+
+def scan_rows(scanned, all_fields):
+    """The review rows for one scanned part: dicts with key, label, value and use (ticked)."""
+    labels = {f["key"]: f["label"] for f in all_fields}
+    rows = [{"key": k, "label": label, "value": _num_text(scanned.get(k) if scanned.get(k) is not None else ""),
+             "use": True} for k, label in SCAN_BASIC]
+    rows += [{"key": f"extra:{k}", "label": labels.get(k, k.replace("_", " ").capitalize()), "value": _num_text(v),
+              "use": True} for k, v in (scanned.get("extra") or {}).items() if v not in (None, "")]
+    rows += [{"key": f"other:{i}", "label": str(label), "value": str(value), "use": True}
+             for i, (label, value) in enumerate(scanned.get("other") or []) if str(value).strip()]
+    return rows
+
+
+def scan_row_is_field(row, category_fields):
+    """True if the row fills one of the category's fields; False if it would go into Other specs."""
+    return row["key"].startswith("extra:") and row["key"][6:] in {f["key"] for f in category_fields}
+
+
+def reviewed_part(category, rows, all_fields, category_fields):
+    """Turn reviewed rows into part data for Inventory.save. Returns (data, error)."""
+    data = {k: "" for k in FIELDS}
+    data["category"] = category if category in CATEGORIES else "Other"
+    defs = {f["key"]: f for f in all_fields}
+    extra, specs = {}, []
+    for row in rows:
+        key, value = row["key"], str(row["value"]).strip()
+        if not (row["use"] or key in SCAN_REQUIRED) or not value:
+            continue
+        if not key.startswith(("extra:", "other:")):
+            data[key] = value
+        elif scan_row_is_field(row, category_fields):
+            clean, err = normalize_field(defs[key[6:]], value)
+            if err:
+                return None, err
+            if clean != "":
+                extra[key[6:]] = clean
+        else:
+            specs.append(f"{row['label']}: {value}")
+    if not data["name"]:
+        return None, "Please enter a name."
+    if not str(data["quantity"] or "1").isdigit() or int(data["quantity"] or 1) < 1:
+        return None, "Quantity must be a whole number."
+    data["quantity"] = int(data["quantity"] or 1)
+    serials = split_serials(data["serial"])
+    if serials and len(serials) != data["quantity"]:
+        return None, (f"Quantity is {data['quantity']} but {len(serials)} serial number(s) given.\n"
+                      "Enter one serial per unit, separated by commas, or untick Serial #.")
+    data["serial"] = ", ".join(serials)
+    data["extra"] = extra
+    data["specs"] = "\n".join(specs)
+    data["price"] = None
+    return data, None
 
 
 def sync_status(status, build_id):
@@ -592,6 +653,31 @@ class Inventory:
                               (build_id, sync_status(r["status"], build_id), self._now(), i))
         self._touch(*touched)
         self.conn.commit()
+
+    def find_serials(self, serials):
+        """Parts that already have any of these serial numbers: {serial: part row}."""
+        wanted = {s.casefold(): s for s in serials if s}
+        found = {}
+        if not wanted:
+            return found
+        for r in self.conn.execute(self.PART_SELECT + " WHERE p.serial != ''").fetchall():
+            for s in split_serials(r["serial"]):
+                if s.casefold() in wanted:
+                    found[wanted[s.casefold()]] = r
+        return found
+
+    def add_scanned(self, parts, build_name="", condition="Used", location="", notes=""):
+        """Save reviewed parts from a scan, optionally in a new build. Returns (build_id or None, part ids)."""
+        build_id = None
+        if build_name.strip():
+            build_id = self.create_build(self.unique_build_name(build_name), notes=notes)
+        ids = []
+        for p in parts:
+            note = "\n".join(x for x in (p.get("notes", ""), notes) if x)
+            ids.append(self.save({**p, "price": _to_float(p.get("price")), "condition": condition,
+                                  "location": location, "notes": note,
+                                  "status": "Installed" if build_id else "In Stock", "build_id": build_id}))
+        return build_id, ids
 
     def known_values(self, column, category=None):
         """Values already used in a column (for suggestions while typing)."""
@@ -2211,6 +2297,301 @@ class PartPicker(Dialog):
         self.destroy()
 
 
+class ScanReviewDialog(Dialog):
+    """Go through every part a scan found: untick or fix each spec, then Add or Skip the part.
+
+    result = (build_id or None, [new part ids]) after Finish."""
+
+    MARKS = {None: "•  To review", "add": "✓  Add", "skip": "✗  Skip"}
+
+    def __init__(self, app, scan):
+        comp = scan.get("computer") or {}
+        self.host = comp.get("hostname") or "This PC"
+        super().__init__(app, f"Review Scan – {self.host}")
+        self.app, self.db, self.scan = app, app.db, scan
+        self.geometry("1120x700")
+        self.minsize(900, 540)
+        all_fields = self.db.fields()
+        self.items = []
+        for p in scan["parts"]:
+            if not isinstance(p, dict):
+                continue
+            self.items.append({"category": p.get("category") if p.get("category") in CATEGORIES else "Other",
+                               "rows": scan_rows(p, all_fields), "decision": None,
+                               "dupes": self.db.find_serials(split_serials(str(p.get("serial") or ""))),
+                               "source": str(p.get("source") or "")})
+        self.current = None
+        self.row_vars = []  # (row, use_var, value_var) for the part on show
+        body = self.body
+
+        machine = " ".join(x for x in (comp.get("maker"), comp.get("model")) if x)
+        when = str(scan.get("scanned_at") or "")[:16].replace("T", " ")
+        ttk.Label(body, text=f"Scan of {self.host}", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        ttk.Label(body, text="  •  ".join(x for x in (machine, comp.get("os"), when and f"scanned {when}") if x),
+                  foreground=C("muted")).pack(anchor="w")
+        ttk.Label(body, wraplength=1050, justify="left", text=(
+            "Check each part on the left. Untick any detail that's wrong or that you don't want saved, fix what "
+            "needs fixing, then choose Add or Skip. Nothing is saved until you click Finish.")).pack(anchor="w", pady=(6, 0))
+        for w in scan.get("warnings") or []:
+            ttk.Label(body, text=f"⚠ {w}", foreground=C("warn")).pack(anchor="w")
+
+        # bottom first, so it keeps its space when the window is small
+        bottom = ttk.Frame(body)
+        bottom.pack(side="bottom", fill="x", pady=(8, 0))
+        opts = ttk.Frame(bottom)
+        opts.pack(fill="x")
+        self.use_build = tk.BooleanVar(value=True)
+        self.build_name = tk.StringVar(value=self.db.unique_build_name(self.host))
+        ttk.Checkbutton(opts, text="Put the added parts in a new build:", variable=self.use_build,
+                        command=lambda: build_entry.config(state="normal" if self.use_build.get() else "disabled")
+                        ).pack(side="left")
+        build_entry = ttk.Entry(opts, textvariable=self.build_name, width=24)
+        build_entry.pack(side="left", padx=(4, 16))
+        ttk.Label(opts, text="Condition:").pack(side="left")
+        self.condition = tk.StringVar(value="Used")
+        ttk.Combobox(opts, textvariable=self.condition, values=CONDITIONS, state="readonly",
+                     width=11).pack(side="left", padx=(4, 16))
+        ttk.Label(opts, text="Location:").pack(side="left")
+        self.location = tk.StringVar()
+        AutocompleteCombobox(opts, textvariable=self.location, values=self.db.known_values("location"),
+                             width=16).pack(side="left", padx=4)
+        buttons = ttk.Frame(bottom)
+        buttons.pack(fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="Save Scan File…", command=self.save_file).pack(side="left")
+        self.progress = ttk.Label(buttons, foreground=C("muted"))
+        self.progress.pack(side="left", padx=12)
+        ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="right")
+        self.finish_btn = ttk.Button(buttons, text="Finish", command=self.finish)
+        self.finish_btn.pack(side="right", padx=6)
+
+        pane = ttk.PanedWindow(body, orient="horizontal")
+        pane.pack(fill="both", expand=True, pady=(8, 0))
+        frame, self.tree = make_tree(pane, [("state", "Review", 135, "w"), ("category", "Category", 95, "w"),
+                                            ("name", "Part", 260, "w")])
+        self.tree.configure(selectmode="browse")
+        self.tree.tag_configure("add", foreground=C("ok"))
+        self.tree.tag_configure("skip", foreground=C("faded"))
+        pane.add(frame, weight=2)
+        self.panel = ttk.Frame(pane, padding=(14, 0, 0, 0))
+        pane.add(self.panel, weight=3)
+        for i, _ in enumerate(self.items):
+            self.tree.insert("", "end", iid=str(i))
+            self.update_row(i)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_select())
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.bind("<Escape>", lambda e: self.cancel())
+        self.update_progress()
+        if self.items:
+            self.tree.selection_set("0")
+        self.run(self.tree)
+
+    # ---- the list
+    def item_name(self, item):
+        values = {r["key"]: r["value"] for r in item["rows"]}
+        return " ".join(x for x in (values.get("manufacturer", ""), values.get("name", "")) if x) or "(no name)"
+
+    def update_row(self, i):
+        item = self.items[i]
+        mark = self.MARKS[item["decision"]]
+        if item["dupes"] and item["decision"] is None:
+            mark = "•  Already have?"
+        self.tree.item(str(i), values=(mark, item["category"], self.item_name(item)),
+                       tags=(item["decision"],) if item["decision"] else ())
+
+    def update_progress(self):
+        done = sum(1 for it in self.items if it["decision"])
+        adding = sum(1 for it in self.items if it["decision"] == "add")
+        left = len(self.items) - done
+        self.progress.config(text=f"{done} of {len(self.items)} reviewed  •  {adding} to add"
+                             + (f"  •  {left} still to review" if left else ""))
+        if left:
+            text = "Finish"
+        elif adding:
+            text = f"Finish – Add {adding} Part{'s' if adding != 1 else ''}"
+        else:
+            text = "Finish (nothing to add)"
+        self.finish_btn.config(text=text)
+
+    def on_select(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        self.store()
+        self.current = int(sel[0])
+        self.show()
+
+    # ---- the part on show
+    def store(self):
+        """Copy what's in the boxes back into the current item."""
+        if self.current is None:
+            return
+        item = self.items[self.current]
+        for row, use, value in self.row_vars:
+            row["use"] = use.get()
+            row["value"] = value.get()
+        item["category"] = self.cat_var.get()
+        self.update_row(self.current)
+
+    def show(self):
+        for w in self.panel.winfo_children():
+            w.destroy()
+        self.row_vars = []
+        item = self.items[self.current]
+        panel = self.panel
+        panel.columnconfigure(2, weight=1)
+
+        top = ttk.Frame(panel)
+        top.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+        ttk.Label(top, text="Category").pack(side="left")
+        self.cat_var = tk.StringVar(value=item["category"])
+        cat = ttk.Combobox(top, textvariable=self.cat_var, values=CATEGORIES, state="readonly", width=14)
+        cat.pack(side="left", padx=6)
+        cat.bind("<<ComboboxSelected>>", lambda e: (self.store(), self.show()))
+        if item["source"]:
+            ttk.Label(top, text=f"read from {item['source']}", foreground=C("muted")).pack(side="right")
+        r = 1
+        if item["dupes"]:
+            lines = [f"Serial {s} is already in your inventory: #{p['id']} {p['manufacturer'] or ''} {p['name']}"
+                     + (f" (in build “{p['build_name']}”)" if p["build_name"] else "")
+                     for s, p in item["dupes"].items()]
+            ttk.Label(panel, text="⚠ " + "\n⚠ ".join(lines) + "\nYou probably want to Skip this one.",
+                      foreground=C("warn"), justify="left", wraplength=560).grid(row=r, column=0, columnspan=3,
+                                                                                sticky="w", pady=(0, 6))
+            r += 1
+
+        cat_fields = self.db.fields_for(item["category"])
+        all_fields = {f["key"]: f for f in self.db.fields()}
+        basic = [x for x in item["rows"] if not x["key"].startswith(("extra:", "other:"))]
+        fields = [x for x in item["rows"] if scan_row_is_field(x, cat_fields)]
+        other = [x for x in item["rows"] if x not in basic and x not in fields]
+
+        def heading(text):
+            nonlocal r
+            ttk.Label(panel, text=text, font=("Segoe UI", 10, "bold")).grid(row=r, column=0, columnspan=3,
+                                                                            sticky="w", pady=(10, 2))
+            r += 1
+
+        def add_row(row):
+            nonlocal r
+            use = tk.BooleanVar(value=row["use"] or row["key"] in SCAN_REQUIRED)
+            value = tk.StringVar(value=row["value"])
+            fdef = all_fields.get(row["key"][6:]) if row["key"].startswith("extra:") else None
+            cell = ttk.Frame(panel)
+            cell.columnconfigure(0, weight=1)
+            if fdef and fdef["type"] == "choice":
+                options = list(fdef["options"]) + [v for v in self.db.field_values(fdef["key"]) if v not in fdef["options"]]
+                box = AutocompleteCombobox(cell, textvariable=value, values=options)
+            else:
+                box = ttk.Entry(cell, textvariable=value)
+            box.grid(row=0, column=0, sticky="ew")
+            if fdef and fdef["type"] == "number" and fdef.get("unit"):
+                ttk.Label(cell, text=fdef["unit"], foreground=C("muted")).grid(row=0, column=1, padx=(6, 0))
+
+            def toggle():
+                box.config(state="normal" if use.get() else "disabled")
+            check = ttk.Checkbutton(panel, variable=use, command=toggle)
+            if row["key"] in SCAN_REQUIRED:
+                check.state(["disabled"])
+            check.grid(row=r, column=0, sticky="w")
+            ttk.Label(panel, text=row["label"]).grid(row=r, column=1, sticky="w", padx=(0, 10), pady=2)
+            cell.grid(row=r, column=2, sticky="ew", pady=2)
+            toggle()
+            self.row_vars.append((row, use, value))
+            r += 1
+
+        heading("Part")
+        for row in basic:
+            add_row(row)
+        if fields:
+            heading(f"{item['category']} details")
+            for row in fields:
+                add_row(row)
+        if other:
+            heading("Other specs (saved as text)")
+            for row in other:
+                add_row(row)
+
+        buttons = ttk.Frame(panel)
+        buttons.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(16, 0))
+        try:
+            ttk.Style().layout("Accent.TButton")
+            accent = "Accent.TButton"
+        except tk.TclError:
+            accent = "TButton"
+        ttk.Button(buttons, text="Add This Part  ▶", style=accent, command=lambda: self.decide("add")).pack(side="right")
+        ttk.Button(buttons, text="Skip", command=lambda: self.decide("skip")).pack(side="right", padx=6)
+        state = {"add": "Marked to add.", "skip": "Marked to skip."}.get(item["decision"], "")
+        if state:
+            ttk.Label(buttons, text=state + " You can still change it.", foreground=C("muted")).pack(side="left")
+
+    def part_data(self, item):
+        return reviewed_part(item["category"], item["rows"], self.db.fields(), self.db.fields_for(item["category"]))
+
+    def decide(self, decision):
+        self.store()
+        item = self.items[self.current]
+        if decision == "add":
+            _, err = self.part_data(item)
+            if err:
+                return messagebox.showerror("Check the details", err, parent=self)
+        item["decision"] = decision
+        self.update_row(self.current)
+        self.update_progress()
+        order = list(range(self.current + 1, len(self.items))) + list(range(self.current))
+        nxt = next((i for i in order if self.items[i]["decision"] is None), None)
+        if nxt is not None:
+            self.tree.selection_set(str(nxt))
+            self.tree.see(str(nxt))
+        else:
+            self.show()
+
+    # ---- buttons
+    def save_file(self):
+        safe = re.sub(r'[\\/:*?"<>|]+', "_", self.host).strip() or "scan"
+        path = filedialog.asksaveasfilename(parent=self, defaultextension=".pcscan",
+                                            initialfile=f"{safe} {date.today()}.pcscan",
+                                            filetypes=[("PC scan file", "*.pcscan"), ("All files", "*.*")])
+        if path:
+            try:
+                pc_scan.write_scan_file(self.scan, path)
+            except OSError as e:
+                return messagebox.showerror("Couldn't save", str(e), parent=self)
+            messagebox.showinfo("Saved", f"Saved the scan (as it was found, before your changes) to\n{path}\n\n"
+                                "Open it with File → Open Scan File… on any computer.", parent=self)
+
+    def cancel(self):
+        self.store()
+        if any(it["decision"] for it in self.items) and not messagebox.askyesno(
+                "Close without saving?", "Close the review? Nothing from this scan will be added.", parent=self):
+            return
+        self.destroy()
+
+    def finish(self):
+        self.store()
+        left = [i for i, it in enumerate(self.items) if it["decision"] is None]
+        if left:
+            self.tree.selection_set(str(left[0]))
+            self.tree.see(str(left[0]))
+            return messagebox.showinfo("Keep going", f"{len(left)} part(s) still need Add or Skip. "
+                                       "Every scanned part has to be reviewed first.", parent=self)
+        parts = []
+        for i, item in enumerate(self.items):
+            if item["decision"] != "add":
+                continue
+            data, err = self.part_data(item)
+            if err:
+                self.tree.selection_set(str(i))
+                return messagebox.showerror("Check the details", err, parent=self)
+            parts.append(data)
+        if not parts:
+            return self.destroy()
+        build = self.build_name.get().strip() if self.use_build.get() else ""
+        when = str(self.scan.get("scanned_at") or "")[:10]
+        note = f"Added from a scan of {self.host}" + (f" on {when}" if when else "") + "."
+        self.result = self.db.add_scanned(parts, build, self.condition.get(), self.location.get().strip(), note)
+        self.destroy()
+
+
 # --------------------------------------------------------------------------- build pages
 
 class BuildListView(ttk.Frame):
@@ -2440,6 +2821,7 @@ class App(tk.Tk):
 
         m = tk.Menu(menubar, tearoff=0)
         m.add_command(label="Open Build File…", accelerator=f"{mod}+O", command=self.open_build_file)
+        m.add_command(label="Open Scan File…", command=self.open_scan_file)
         m.add_separator()
         m.add_command(label="Import Parts from CSV…", command=self.import_csv)
         m.add_command(label="Export All Parts to CSV…", command=self.export_csv)
@@ -2452,6 +2834,7 @@ class App(tk.Tk):
 
         m = tk.Menu(menubar, tearoff=0)
         m.add_command(label="Add Part…", accelerator=f"{mod}+N", command=self.add_part)
+        m.add_command(label="Scan This PC…", command=self.scan_this_pc)
         m.add_command(label="Edit Part…", command=self.edit_part)
         m.add_command(label="Duplicate Part…", command=self.duplicate_part)
         m.add_command(label="Delete Part(s)", accelerator="Del", command=self.delete_parts)
@@ -2587,6 +2970,7 @@ class App(tk.Tk):
         except tk.TclError:
             accent = "TButton"
         for text, cmd, st in [("Delete", self.delete_parts, "TButton"), ("Edit", self.edit_part, "TButton"),
+                              ("Scan This PC", self.scan_this_pc, "TButton"),
                               ("+ Add Part", self.add_part, accent), ("+ New Build", self.new_build, accent)]:
             ttk.Button(actions, text=text, command=cmd, style=st).pack(side="right", padx=2)
 
@@ -2882,6 +3266,68 @@ class App(tk.Tk):
             self.db.export_build(build_id, path)
             messagebox.showinfo("Saved", f"Saved “{b['name']}” to\n{path}", parent=parent or self)
 
+    # ---- Scan This PC
+    def scan_this_pc(self):
+        win = tk.Toplevel(self)
+        win.title("Scanning")
+        win.transient(self)
+        win.resizable(False, False)
+        style_titlebar(win)
+        frame = ttk.Frame(win, padding=24)
+        frame.pack()
+        ttk.Label(frame, text="Reading this PC's hardware…\nThis can take up to a minute.", justify="center").pack()
+        bar = ttk.Progressbar(frame, mode="indeterminate", length=280)
+        bar.pack(pady=(14, 0))
+        bar.start(12)
+        win.protocol("WM_DELETE_WINDOW", lambda: None)  # wait for the scan
+        win.grab_set()
+        results = queue.Queue()
+
+        def work():
+            try:
+                results.put(("ok", pc_scan.scan()))
+            except Exception as e:  # a scan problem must never take the app down
+                results.put(("error", e))
+        threading.Thread(target=work, daemon=True).start()
+
+        def poll():
+            try:
+                kind, value = results.get_nowait()
+            except queue.Empty:
+                return self.after(150, poll)
+            win.grab_release()
+            win.destroy()
+            if kind == "error":
+                return messagebox.showerror("Scan failed", f"Couldn't read this PC's hardware:\n\n{value}", parent=self)
+            self.review_scan(value)
+        self.after(150, poll)
+
+    def open_scan_file(self):
+        path = filedialog.askopenfilename(filetypes=[("PC scan file", "*.pcscan"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            data = pc_scan.read_scan_file(path)
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            return messagebox.showerror("Can't open scan", str(e))
+        self.review_scan(data)
+
+    def review_scan(self, data):
+        if not data.get("parts"):
+            return messagebox.showinfo("Scan", "The scan didn't find any parts.", parent=self)
+        result = ScanReviewDialog(self, data).result
+        if not result:
+            return
+        build_id, ids = result
+        self.data_changed(select_id=ids[0] if ids else None)
+        if build_id:
+            self.open_build(build_id)
+            if self.sync_enabled():
+                self.sync_soon(500)
+        messagebox.showinfo("Scan added", f"Added {len(ids)} part(s)"
+                            + (f" in the build “{self.db.get_build(build_id)['name']}”." if build_id else ".")
+                            + ("\n\nThe build will sync to your server." if build_id and self.sync_enabled() else ""))
+
     def open_build_file(self):
         path = filedialog.askopenfilename(filetypes=[("PC build file", "*.pcbuild"),
                                                      ("JSON", "*.json"), ("All files", "*.*")])
@@ -3054,7 +3500,9 @@ class App(tk.Tk):
         messagebox.showinfo("How to Use", (
             "Parts\n"
             "• Add every part you own with “+ Add Part”.\n"
-            "• Right-click parts to add them to a build or take them out.\n\n"
+            "• Right-click parts to add them to a build or take them out.\n"
+            "• “Scan This PC” reads this computer's CPU, board, RAM, graphics, drives and monitors. "
+            "You check each part (untick or fix any detail) and choose Add or Skip before anything is saved.\n\n"
             "Finding parts\n"
             "• The button next to the search box picks which fields search looks in. "
             "Every word you type must match.\n"
@@ -3081,4 +3529,10 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--scan":
+        # Companion mode: PC-Parts-Inventory --scan [file.pcscan] writes a scan file to review on any computer
+        # (File → Open Scan File…), without opening the app or touching its database.
+        out = sys.argv[2] if len(sys.argv) > 2 else f"{pc_scan.platform.node() or 'pc'} {date.today()}.pcscan"
+        pc_scan.write_scan_file(pc_scan.scan(), out)
+        sys.exit(0)
     App(Inventory()).mainloop()

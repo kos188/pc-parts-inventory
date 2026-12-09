@@ -5,6 +5,7 @@ A desktop app for keeping track of your PC hardware and the builds it goes into.
 - Track every part: category, brand, model, serial number, condition, status, location, price and warranty.
 - Group parts into **builds**. Each build page shows every part in it, the total cost, and which core parts are missing.
 - Save a build as a `.pcbuild` file to share or archive it, and open other people's build files.
+- **Scan This PC:** reads the CPU, motherboard, RAM sticks, graphics cards, drives and monitors of the computer it runs on, then shows every part for you to check before anything is saved (see below).
 - Import and export your parts as CSV.
 - **Sync builds between computers** (for example a desktop and a MacBook) through a small server you run in Docker or on Unraid.
 - **Custom fields** for each kind of part, for example socket, cores and clock speeds for CPUs, PCIe or MXM for GPUs, DIMM or SODIMM and capacity for RAM, and capacity and form factor for drives. A set of common fields comes built in. Add your own under **Parts → Custom Fields…** (text, number with a unit, choice list, or size in MB/GB/TB). They show in a **Key Specs** column, and you can search them.
@@ -26,6 +27,35 @@ Every push also runs **Actions → Build apps**, and you can download test build
   The app isn't signed, so the first time you open it, right-click it and choose **Open**.
 
 You can also run it from source: `pip install sv-ttk` (optional, for the Windows 11 look), then `python pc_inventory.py`.
+
+## Scanning a PC
+
+**Parts → Scan This PC…** (or the **Scan This PC** button) reads this computer's hardware with tools the
+operating system already has: PowerShell on Windows, `system_profiler` on macOS. Nothing extra to install.
+
+It finds the CPU (cores, threads, clock, socket), motherboard (model, chipset, serial), each RAM stick
+(identical sticks are grouped, with one serial per stick), graphics cards (VRAM, card maker), drives
+(capacity, NVMe/SATA/HDD, serial) and connected monitors. PSUs, cases and coolers can't be detected, so add those by hand.
+
+Then a review window opens, and **nothing is saved until you've been through every part**:
+
+- Each detail has a checkbox. Untick anything wrong or that you don't want saved, or fix the value.
+- Choose **Add This Part** or **Skip** for each part. **Finish** works only once every part has one or the other.
+- Parts whose serial number is already in your inventory are marked **Already have?** so you don't add them twice.
+- Tick **Put the added parts in a new build** to file them under a build named after the computer. With sync
+  turned on, that build goes to your server like any other.
+
+**Scanning a PC that doesn't have your inventory**, for example a friend's PC or one you're about to sell: run the app
+there and click **Save Scan File…** in the review window, or run it with `--scan`:
+
+```
+PC-Parts-Inventory.exe --scan "my-pc.pcscan"
+```
+
+That writes the scan and quits without touching any database. Back on your own computer, **File → Open Scan File…**
+opens the same review window. `python pc_scan.py my-pc.pcscan` does the same from source.
+
+On Linux (from source), RAM stick details need root. Without it you get the total memory only.
 
 ## Syncing builds between computers
 
@@ -104,7 +134,7 @@ The tag's **Build apps** run tests and builds both apps, then creates a GitHub R
 ## Development
 
 ```bash
-python -m unittest discover -s tests -v   # database, build files, two-computer sync and server tests
+python -m unittest discover -s tests -v   # database, build files, scanning, two-computer sync and server tests
 ```
 
 Server API: see the docstring at the top of [`server/sync_server.py`](server/sync_server.py).

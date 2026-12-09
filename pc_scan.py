@@ -1,0 +1,739 @@
+"""Find the hardware in this computer, for PC Parts Inventory's "Scan This PC".
+
+Uses only what the operating system already has:
+  Windows  PowerShell + CIM (Win32_Processor, MSFT_PhysicalDisk, WmiMonitorID, ...)
+  macOS    system_profiler and sysctl
+  Linux    /proc, /sys/class/dmi, lsblk and lspci (best effort; module details need root)
+
+scan() returns a plain dict (saved as a .pcscan file):
+  {"format": SCAN_FORMAT, "version": 1, "scanned_at": ..., "computer": {...}, "parts": [...], "warnings": [...]}
+Each part: category, manufacturer, name, model, serial (one per unit, comma separated), quantity,
+extra (values for the app's custom fields, by field key) and other ([label, value] specs with no field).
+Nothing here is saved anywhere: the app shows every part for review first.
+
+Collecting (running commands) and parsing (turning their output into parts) are separate, so the
+parsers can be tested with sample output on any OS.
+"""
+
+import base64
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+from datetime import datetime
+
+SCAN_FORMAT = "pc-parts-inventory-scan"
+SCAN_VERSION = 1
+
+
+class ScanError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- text helpers
+
+# Values firmware puts in fields nobody filled in.
+_JUNK = re.compile(
+    r"^(to be filled by o\.?e\.?m\.?|default string|system (serial|product) (number|name)|base board serial number|"
+    r"not (specified|applicable|available)|none|n/?a|unknown|undefined|null|o\.?e\.?m\.?|"
+    r"serial ?number|sernum\d*|0x0+|0+|f+|x+|1234567890?|123456789|chassis serial number|"
+    r"part ?num\d*|modulepartnumber\d*|dimm_?\d*|sample|\.+|-+|empty)$", re.I)
+
+VENDORS = [  # (pattern, nice name), checked in order
+    (r"asustek|^asus", "ASUS"), (r"micro-star|^msi\b", "MSI"), (r"gigabyte|^gbt\b", "Gigabyte"),
+    (r"asrock", "ASRock"), (r"^evga", "EVGA"), (r"zotac", "Zotac"), (r"palit", "Palit"), (r"sapphire", "Sapphire"),
+    (r"powercolor|tul corp", "PowerColor"), (r"^xfx", "XFX"), (r"^pny", "PNY"), (r"^nvidia", "NVIDIA"),
+    (r"advanced micro devices|^amd\b|authenticamd|\bati\b", "AMD"), (r"genuineintel|^intel", "Intel"),
+    (r"^apple", "Apple"), (r"^dell", "Dell"), (r"hewlett|^hp\b|^hpe?\b", "HP"), (r"^lenovo", "Lenovo"),
+    (r"^acer", "Acer"), (r"samsung", "Samsung"), (r"sk ?hynix|^hynix", "SK hynix"), (r"micron", "Micron"),
+    (r"crucial", "Crucial"), (r"kingston|hyperx", "Kingston"), (r"corsair", "Corsair"), (r"g[. ]?skill", "G.Skill"),
+    (r"team ?group|^team\b", "TeamGroup"), (r"western digital|^wdc?\b", "Western Digital"), (r"seagate", "Seagate"),
+    (r"toshiba|kioxia", "Kioxia/Toshiba"), (r"sandisk", "SanDisk"), (r"^lg\b|goldstar", "LG"), (r"benq", "BenQ"),
+    (r"viewsonic", "ViewSonic"), (r"^aoc\b", "AOC"), (r"supermicro", "Supermicro"), (r"biostar", "Biostar"),
+    (r"^sabrent", "Sabrent"), (r"^adata|^xpg\b", "ADATA"), (r"^patriot", "Patriot"), (r"^lexar", "Lexar"),
+]
+
+# JEDEC codes some firmware reports instead of a RAM maker's name (Windows, older Macs).
+JEDEC = {"80CE": "Samsung", "CE00": "Samsung", "80AD": "SK hynix", "AD00": "SK hynix", "802C": "Micron",
+         "2C00": "Micron", "859B": "Crucial", "9B05": "Crucial", "04CD": "G.Skill", "CD04": "G.Skill",
+         "029E": "Corsair", "9E02": "Corsair", "0198": "Kingston", "9801": "Kingston", "04EF": "TeamGroup",
+         "EF04": "TeamGroup", "0502": "Patriot", "8502": "Patriot", "04CB": "ADATA", "CB04": "ADATA"}
+# RAM part number prefixes, for when the maker field is useless.
+RAM_PREFIXES = [("CMK", "Corsair"), ("CMW", "Corsair"), ("CMH", "Corsair"), ("CMT", "Corsair"), ("CMSX", "Corsair"),
+                ("CMSO", "Corsair"), ("F4-", "G.Skill"), ("F5-", "G.Skill"), ("F3-", "G.Skill"), ("KF", "Kingston"),
+                ("KHX", "Kingston"), ("KVR", "Kingston"), ("CT", "Crucial"), ("BL", "Crucial"),
+                ("M378", "Samsung"), ("M471", "Samsung"), ("M321", "Samsung"), ("M323", "Samsung"),
+                ("M425", "Samsung"), ("HMA", "SK hynix"), ("HMCG", "SK hynix"), ("HMAA", "SK hynix"),
+                ("MTA", "Micron"), ("MTC", "Micron"), ("TF", "TeamGroup"), ("TLZ", "TeamGroup"),
+                ("TDZ", "TeamGroup"), ("PSD", "Patriot"), ("PVS", "Patriot"), ("AX4", "ADATA"), ("AX5", "ADATA")]
+# PCI subsystem vendor ids: the company that made the graphics card (not the chip).
+PCI_VENDORS = {"1043": "ASUS", "1462": "MSI", "1458": "Gigabyte", "3842": "EVGA", "19DA": "Zotac", "1569": "Palit",
+               "10B0": "Gainward", "10DE": "NVIDIA", "1002": "AMD", "1DA2": "Sapphire", "148C": "PowerColor",
+               "1682": "XFX", "196E": "PNY", "1849": "ASRock", "8086": "Intel", "7377": "Colorful",
+               "1B4C": "KFA2/Galax", "174B": "Sapphire", "106B": "Apple", "1028": "Dell", "103C": "HP",
+               "17AA": "Lenovo", "1025": "Acer"}
+PCI_CHIP_VENDORS = {"10DE": "NVIDIA", "1002": "AMD", "8086": "Intel", "1414": "Microsoft", "15AD": "VMware",
+                    "80EE": "VirtualBox", "1234": "QEMU", "1AF4": "Red Hat (virtio)"}
+# Monitor maker codes from EDID.
+MONITOR_VENDORS = {"DEL": "Dell", "SAM": "Samsung", "SEC": "Samsung", "GSM": "LG", "LGD": "LG", "ACR": "Acer",
+                   "AUS": "ASUS", "BNQ": "BenQ", "AOC": "AOC", "HWP": "HP", "HPN": "HP", "LEN": "Lenovo",
+                   "MSI": "MSI", "VSC": "ViewSonic", "GBT": "Gigabyte", "PHL": "Philips", "APP": "Apple",
+                   "SNY": "Sony", "IVM": "iiyama", "NEC": "NEC", "EIZ": "EIZO", "ENC": "EIZO", "HKC": "HKC",
+                   "AOR": "Alienware", "XMI": "Xiaomi", "MEG": "Monoprice", "SHP": "Sharp", "BOE": "BOE",
+                   "AUO": "AU Optronics", "CMN": "Innolux", "IQU": "Innocn", "KOE": "Koorui", "PNP": ""}
+
+SMBIOS_MEMORY = {20: "DDR", 21: "DDR2", 24: "DDR3", 26: "DDR4", 29: "LPDDR3", 30: "LPDDR4", 34: "DDR5",
+                 35: "LPDDR5"}
+WIN_RAM_FORM = {8: "DIMM", 12: "SODIMM"}
+WIN_BUS = {7: "USB", 11: "SATA", 17: "NVMe", 3: "ATA", 10: "SAS", 1: "SCSI", 8: "RAID", 12: "SD", 13: "MMC"}
+WIN_SKIP_BUS = {14, 15, 16}  # virtual disks, VHDs, Storage Spaces
+
+
+def clean(text):
+    """Tidy a value from firmware: drop ™/®, padding and placeholder text."""
+    if text is None:
+        return ""
+    text = str(text).replace("\x00", " ")
+    text = re.sub(r"\((R|TM|tm|r)\)|[®™]", "", text)
+    text = re.sub(r"\s+", " ", text).strip().strip(".").strip()
+    return "" if _JUNK.match(text) else text
+
+
+def clean_serial(text):
+    s = clean(text).replace(" ", "")
+    if re.fullmatch(r"[0-9A-Fa-f]{4}(_[0-9A-Fa-f]{4}){3,}", s):
+        return ""  # an NVMe EUI-64 id, not the serial on the label
+    return "" if _JUNK.match(s) else s
+
+
+def vendor(text):
+    """'ASUSTeK COMPUTER INC.' -> 'ASUS'; unknown names come back tidied."""
+    t = clean(text)
+    m = re.fullmatch(r"(?:0x)?([0-9A-Fa-f]{4})(?:[0-9A-Fa-f]{4,})?", t)
+    if m and m.group(1).upper() in JEDEC:
+        return JEDEC[m.group(1).upper()]
+    if re.fullmatch(r"(?:0x)?[0-9A-Fa-f]{4,}", t):
+        return ""  # an unknown JEDEC code
+    for pattern, nice in VENDORS:
+        if re.search(pattern, t, re.I):
+            return nice
+    t = re.sub(r",?\s+(Inc|Co|Corp|Corporation|Ltd|Limited|Technology|International|Computer)\b\.?.*$", "", t, flags=re.I)
+    return t.strip(" ,.")
+
+
+def known_vendor(text):
+    """Like vendor(), but '' for names that aren't a known maker."""
+    t = clean(text)
+    return next((nice for pattern, nice in VENDORS if re.search(pattern, t, re.I)), "")
+
+
+def strip_brand(name, brand):
+    if brand and name.lower().startswith(brand.lower() + " "):
+        return name[len(brand) + 1:]
+    return name
+
+
+def num(value):
+    try:
+        return float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def as_list(value):
+    """PowerShell's JSON: one item comes back as an object, none as null, and 5.1 sometimes wraps lists."""
+    if value is None:
+        return []
+    if isinstance(value, dict) and isinstance(value.get("value"), list) and set(value) <= {"value", "Count"}:
+        return value["value"]
+    return value if isinstance(value, list) else [value]
+
+
+def drive_size(nbytes):
+    """Drives are sold in decimal units: 1000204886016 -> '1 TB', 500107862016 -> '500 GB'."""
+    n = num(nbytes)
+    if not n:
+        return ""
+    gb = n / 1e9
+    if gb >= 1000:
+        return f"{round(gb / 1000, 1):g} TB"
+    return f"{round(gb):g} GB"
+
+
+def memory_size(nbytes):
+    """RAM and VRAM use binary units: 17179869184 -> '16 GB'."""
+    n = num(nbytes)
+    if not n:
+        return ""
+    gib = n / 2 ** 30
+    if gib < 1:
+        return f"{round(n / 2 ** 20):g} MB"
+    return f"{round(gib, 1):g} GB"
+
+
+def size_text(text):
+    """'16 GB', '16GB', '2 TB' -> same, tidied; '' if it isn't a size."""
+    m = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([MGT])i?B?\s*", str(text or ""), re.I)
+    return f"{float(m.group(1)):g} {m.group(2).upper()}B" if m else ""
+
+
+def clean_cpu_name(name):
+    n = clean(name)
+    n = re.sub(r"^\d+(st|nd|rd|th) Gen\s+", "", n, flags=re.I)
+    n = re.sub(r"\s+(CPU\s*)?@\s*[\d.]+\s*GHz$", "", n, flags=re.I)
+    n = re.sub(r"\s+(with|w/)\s+Radeon.*$", "", n, flags=re.I)
+    n = re.sub(r"\s+\d+-Core( Processor)?$", "", n, flags=re.I)
+    n = re.sub(r"\s+(Dual|Quad|Six|Eight|Ten|Twelve|Sixteen)-Core( Processor)?$", "", n, flags=re.I)
+    n = re.sub(r"\s+Processor$", "", n, flags=re.I)
+    return n.strip()
+
+
+def cpu_socket(text):
+    """Only keep socket names that look real ('AM5', 'LGA1700'); boards often say 'CPU 1' or 'U3E1'."""
+    t = clean(text).upper().replace(" ", "")
+    m = re.fullmatch(r"(?:SOCKET)?(AM[2-9]\+?|LGA\d{3,4}|STR[X]?\d|SP\d|FM\d\+?|TR4)", t)
+    if not m:
+        return ""
+    s = m.group(1)
+    return {"STR5": "sTR5", "STRX4": "sTRX4", "TR4": "TR4"}.get(s, s)
+
+
+def board_chipset(product):
+    m = re.search(r"\b([ABHXZQW]\d{2,3}[EMS]?)\b", clean(product).upper())
+    return m.group(1) if m else ""
+
+
+def is_integrated_gpu(name):
+    n = name.lower()
+    return bool(re.search(r"\b(uhd|iris|hd) graphics|intel\(r\) graphics|^intel graphics|arc graphics$|"
+                          r"^(amd )?radeon\(?(tm)?\)? graphics$|radeon \d{3}m|vega \d+ graphics|"
+                          r"^apple m\d", n))
+
+
+def is_virtual_gpu(name):
+    return bool(re.search(r"basic (display|render)|remote|virtual|vmware|virtualbox|parsec|citrix|"
+                          r"hyper-v|qxl|virtio|indirect display|dummy|spacedesk|luminon|meta virtual", name, re.I))
+
+
+def group_ram(modules):
+    """Identical sticks become one part with a quantity (and one serial per stick when every stick has one)."""
+    out, seen = [], {}
+    for m in modules:
+        key = (m["manufacturer"], m["model"], m["name"], json.dumps(m["extra"], sort_keys=True))
+        if key in seen:
+            g = seen[key]
+            g["quantity"] += 1
+            g["_serials"].append(m["serial"])
+        else:
+            g = dict(m, _serials=[m["serial"]])
+            seen[key] = g
+            out.append(g)
+    for g in out:
+        serials = g.pop("_serials")
+        g["serial"] = ", ".join(serials) if all(serials) else ""
+        if not all(serials) and any(serials):
+            g["other"].append(["Serials found", ", ".join(s for s in serials if s)])
+    return out
+
+
+def part(category, name, manufacturer="", model="", serial="", quantity=1, fields=None, other=(), source=""):
+    manufacturer = vendor(manufacturer) if manufacturer else ""
+    name = strip_brand(clean(name), manufacturer)
+    return {"category": category, "manufacturer": manufacturer, "name": name, "model": clean(model),
+            "serial": clean_serial(serial), "quantity": quantity,
+            "extra": {k: v for k, v in (fields or {}).items() if v not in (None, "")},
+            "other": [[label, str(v)] for label, v in other if v not in (None, "")], "source": source}
+
+
+def ram_name(capacity, ram_type, speed):
+    bits = [capacity, ram_type, f"{speed:g}" if speed else ""]
+    return " ".join(b for b in bits if b) or "Memory module"
+
+
+def ram_vendor(maker, part_no):
+    v = vendor(maker)
+    if not v:
+        for prefix, nice in RAM_PREFIXES:
+            if clean(part_no).upper().startswith(prefix):
+                return nice
+    return v
+
+
+# --------------------------------------------------------------------------- Windows
+
+WIN_SCRIPT = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Remove-TypeData System.Array -ErrorAction SilentlyContinue
+function Q($class, $props, $ns = 'root/cimv2') { @(Get-CimInstance -Namespace $ns -ClassName $class | Select-Object $props) }
+$vram = @(Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' |
+  ForEach-Object { [pscustomobject]@{ DriverDesc = $_.DriverDesc; Bytes = $_.'HardwareInformation.qwMemorySize';
+                                     MatchingDeviceId = $_.MatchingDeviceId } })
+[pscustomobject]@{
+  system   = Q Win32_ComputerSystem Manufacturer, Model, SystemType
+  os       = Q Win32_OperatingSystem Caption, Version
+  bios     = Q Win32_BIOS SerialNumber, SMBIOSBIOSVersion
+  cpu      = Q Win32_Processor Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, SocketDesignation
+  board    = Q Win32_BaseBoard Manufacturer, Product, SerialNumber, Version
+  memory   = Q Win32_PhysicalMemory Manufacturer, PartNumber, SerialNumber, Capacity, Speed, ConfiguredClockSpeed, SMBIOSMemoryType, FormFactor, DeviceLocator
+  gpu      = Q Win32_VideoController Name, AdapterCompatibility, AdapterRAM, PNPDeviceID, DriverVersion
+  vram     = $vram
+  disks    = Q MSFT_PhysicalDisk FriendlyName, Model, SerialNumber, Size, MediaType, BusType, FirmwareVersion root/Microsoft/Windows/Storage
+  diskdrives = Q Win32_DiskDrive Model, SerialNumber, Size, InterfaceType, MediaType
+  monitors = Q WmiMonitorID ManufacturerName, UserFriendlyName, SerialNumberID, ProductCodeID, YearOfManufacture root/wmi
+} | ConvertTo-Json -Depth 5 -Compress
+"""
+
+
+def _run(cmd, timeout=90, **kw):
+    flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW: no console flashing up
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=flags, **kw)
+    except FileNotFoundError:
+        raise ScanError(f"{cmd[0]} isn't available on this computer.")
+    except subprocess.TimeoutExpired:
+        raise ScanError(f"{cmd[0]} took too long to answer.")
+    return r.stdout.decode("utf-8", "replace")
+
+
+def collect_windows():
+    encoded = base64.b64encode(WIN_SCRIPT.encode("utf-16-le")).decode()
+    out = _run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-EncodedCommand", encoded])
+    start = out.find("{")
+    try:
+        return json.loads(out[start:]) if start >= 0 else {}
+    except ValueError:
+        raise ScanError("Windows returned hardware details the app couldn't read.")
+
+
+def _wmi_text(codes):
+    """WmiMonitorID stores names as lists of character codes padded with zeros."""
+    if isinstance(codes, str):
+        return clean(codes)
+    return clean("".join(chr(c) for c in as_list(codes) if isinstance(c, int) and c > 0))
+
+
+def parse_windows(raw):
+    parts, computer = [], {}
+    system = (as_list(raw.get("system")) or [{}])[0]
+    os_info = (as_list(raw.get("os")) or [{}])[0]
+    bios = (as_list(raw.get("bios")) or [{}])[0]
+    computer = {"os": clean(os_info.get("Caption")), "maker": vendor(system.get("Manufacturer")),
+                "model": clean(system.get("Model")), "serial": clean_serial(bios.get("SerialNumber"))}
+
+    for c in as_list(raw.get("cpu")):
+        brand = vendor(c.get("Manufacturer"))
+        mhz = num(c.get("MaxClockSpeed"))
+        parts.append(part("CPU", clean_cpu_name(c.get("Name")), brand, fields={
+            "cores": int(num(c.get("NumberOfCores")) or 0) or None,
+            "threads": int(num(c.get("NumberOfLogicalProcessors")) or 0) or None,
+            "base_clock": round(mhz / 1000, 2) if mhz else None,
+            "socket": cpu_socket(c.get("SocketDesignation"))}, source="Win32_Processor"))
+
+    modules = []
+    for m in as_list(raw.get("memory")):
+        ram_type = SMBIOS_MEMORY.get(int(num(m.get("SMBIOSMemoryType")) or 0), "")
+        speed = num(m.get("Speed")) or num(m.get("ConfiguredClockSpeed"))
+        cap = memory_size(m.get("Capacity"))
+        configured = num(m.get("ConfiguredClockSpeed"))
+        modules.append(part(
+            "RAM", ram_name(cap, ram_type, speed), ram_vendor(m.get("Manufacturer"), m.get("PartNumber")),
+            model=m.get("PartNumber"), serial=m.get("SerialNumber"),
+            fields={"capacity": cap, "ram_type": ram_type, "ram_speed": speed,
+                    "ram_module": WIN_RAM_FORM.get(int(num(m.get("FormFactor")) or 0), "")},
+            other=[("Running at", f"{configured:g} MT/s" if configured and configured != speed else "")],
+            source="Win32_PhysicalMemory"))
+    ram = group_ram(modules)
+
+    for b in as_list(raw.get("board")):
+        ram_types = {r["extra"].get("ram_type") for r in ram} - {"", None}
+        parts.append(part("Motherboard", b.get("Product"), b.get("Manufacturer"), model=b.get("Product"),
+                          serial=b.get("SerialNumber"),
+                          fields={"chipset": board_chipset(b.get("Product")),
+                                  "ram_type": ram_types.pop() if len(ram_types) == 1 else "",
+                                  "socket": parts[0]["extra"].get("socket", "") if parts and parts[0]["category"] == "CPU" else ""},
+                          other=[("Revision", clean(b.get("Version"))), ("BIOS", clean(bios.get("SMBIOSBIOSVersion")))],
+                          source="Win32_BaseBoard"))
+    parts += ram
+
+    vram = {clean(v.get("DriverDesc")).lower(): num(v.get("Bytes")) for v in as_list(raw.get("vram"))
+            if v.get("DriverDesc") and num(v.get("Bytes"))}
+    for g in as_list(raw.get("gpu")):
+        name = clean(g.get("Name"))
+        if not name or is_virtual_gpu(name):
+            continue
+        pnp = str(g.get("PNPDeviceID") or "").upper()
+        chip_vendor = re.search(r"VEN_([0-9A-F]{4})", pnp)
+        chip_brand = PCI_CHIP_VENDORS.get(chip_vendor.group(1), "") if chip_vendor else vendor(g.get("AdapterCompatibility"))
+        sub = re.search(r"SUBSYS_[0-9A-F]{4}([0-9A-F]{4})", pnp)
+        card_brand = PCI_VENDORS.get(sub.group(1), "") if sub else ""
+        chip = strip_brand(name, chip_brand or vendor(g.get("AdapterCompatibility")))
+        integrated = is_integrated_gpu(name)
+        mem = vram.get(name.lower()) or num(g.get("AdapterRAM"))
+        # A card's subsystem id names the card maker; for graphics built into the CPU it's the board maker.
+        brand = (chip_brand if integrated else card_brand or chip_brand) or g.get("AdapterCompatibility")
+        parts.append(part("GPU", chip, brand, fields={
+            "chipset": chip, "vram": "" if integrated else memory_size(mem),
+            "gpu_form_factor": "Integrated" if integrated else "PCIe"},
+            other=[("Driver", clean(g.get("DriverVersion"))),
+                   ("Note", "Built into the CPU. Skip it unless you track it separately." if integrated else "")],
+            source="Win32_VideoController"))
+
+    disks = as_list(raw.get("disks"))
+    if disks:
+        for d in disks:
+            bus = int(num(d.get("BusType")) or 0)
+            if bus in WIN_SKIP_BUS:
+                continue
+            media = int(num(d.get("MediaType")) or 0)
+            model = clean(d.get("Model")) or clean(d.get("FriendlyName"))
+            parts.append(storage_part(model, d.get("SerialNumber"), d.get("Size"), WIN_BUS.get(bus, ""),
+                                      {3: "hdd", 4: "ssd"}.get(media, ""), d.get("FirmwareVersion"),
+                                      "MSFT_PhysicalDisk"))
+    else:  # older Windows without the Storage module
+        for d in as_list(raw.get("diskdrives")):
+            model = clean(d.get("Model"))
+            if not model or re.search(r"virtual|vhd|msft", model, re.I):
+                continue
+            iface = clean(d.get("InterfaceType")).upper()
+            parts.append(storage_part(model, d.get("SerialNumber"), d.get("Size"),
+                                      {"USB": "USB", "IDE": "SATA", "SCSI": ""}.get(iface, iface), "", "",
+                                      "Win32_DiskDrive"))
+
+    for m in as_list(raw.get("monitors")):
+        name = _wmi_text(m.get("UserFriendlyName"))
+        if not name:
+            continue  # built-in laptop screens usually have no name
+        code = _wmi_text(m.get("ManufacturerName")).upper()
+        parts.append(part("Monitor", name, MONITOR_VENDORS.get(code, code), serial=_wmi_text(m.get("SerialNumberID")),
+                          other=[("Made in", m.get("YearOfManufacture") or "")], source="WmiMonitorID"))
+    return computer, parts
+
+
+def storage_part(model, serial, size, bus, media, firmware, source):
+    """bus: NVMe / SATA / USB / ...; media: ssd / hdd / '' (unknown)."""
+    model = clean(model)
+    brand = known_vendor(model.split(" ")[0]) if model else ""
+    if not brand and re.match(r"(ST\d)", model):
+        brand = "Seagate"
+    elif not brand and re.match(r"(WDS|WD\d|WDC)", model):
+        brand = "Western Digital"
+    elif not brand and re.match(r"(MZ-|MZV|MZ7)", model):
+        brand = "Samsung"
+    if bus == "USB":
+        kind = "USB / External"
+    elif bus == "NVMe" or "nvme" in model.lower():
+        kind = "NVMe SSD"
+    elif media == "hdd":
+        kind = "HDD"
+    elif media == "ssd" or re.search(r"\bssd\b|solid state", model, re.I):
+        kind = "SATA SSD"
+    else:
+        kind = ""
+    form = "M.2 2280" if kind == "NVMe SSD" else ""  # most NVMe drives; easy to change in the review
+    cap = drive_size(size)
+    return part("Storage", model or f"{cap} drive", brand, model=model, serial=serial,
+                fields={"capacity": cap, "storage_type": kind, "storage_form_factor": form},
+                other=[("Interface", bus), ("Firmware", clean(firmware))], source=source)
+
+
+# --------------------------------------------------------------------------- macOS
+
+def collect_macos():
+    out = _run(["system_profiler", "-json", "SPHardwareDataType", "SPDisplaysDataType", "SPMemoryDataType",
+                "SPNVMeDataType", "SPSerialATADataType", "SPSoftwareDataType"], timeout=120)
+    try:
+        raw = json.loads(out)
+    except ValueError:
+        raise ScanError("system_profiler returned details the app couldn't read.")
+    raw["sysctl"] = {}
+    for key in ("machdep.cpu.brand_string", "hw.physicalcpu", "hw.logicalcpu", "hw.cpufrequency"):
+        try:
+            raw["sysctl"][key] = _run(["sysctl", "-n", key], timeout=10).strip()
+        except ScanError:
+            pass
+    return raw
+
+
+def _first(raw, key):
+    items = raw.get(key) or []
+    return items[0] if items else {}
+
+
+def _walk_items(node):
+    """Every dict nested under _items lists (system_profiler's tree of controllers and devices)."""
+    if isinstance(node, list):
+        for x in node:
+            yield from _walk_items(x)
+    elif isinstance(node, dict):
+        yield node
+        yield from _walk_items(node.get("_items", []))
+
+
+def parse_macos(raw):
+    parts = []
+    hw = _first(raw, "SPHardwareDataType")
+    sw = _first(raw, "SPSoftwareDataType")
+    sysctl = raw.get("sysctl", {})
+    computer = {"os": clean(sw.get("os_version")), "maker": "Apple",
+                "model": " ".join(x for x in (clean(hw.get("machine_name")), clean(hw.get("machine_model"))) if x),
+                "serial": clean_serial(hw.get("serial_number"))}
+    apple_silicon = bool(hw.get("chip_type"))
+
+    if apple_silicon:
+        chip = clean(hw.get("chip_type"))
+        m = re.match(r"proc (\d+)(?::(\d+):(\d+))?", str(hw.get("number_processors", "")))
+        cores = int(m.group(1)) if m else num(sysctl.get("hw.physicalcpu"))
+        other = [("Performance / efficiency cores", f"{m.group(2)} / {m.group(3)}" if m and m.group(2) else "")]
+        parts.append(part("CPU", chip, "Apple", fields={"cores": cores, "threads": cores},
+                          other=other + [("Part of", "Apple silicon (system on a chip)")], source="SPHardwareDataType"))
+    else:
+        brand_string = sysctl.get("machdep.cpu.brand_string") or hw.get("cpu_type")
+        ghz = num(str(hw.get("current_processor_speed", "")).split(" ")[0])
+        cores = num(sysctl.get("hw.physicalcpu")) or num(hw.get("number_processors"))
+        threads = num(sysctl.get("hw.logicalcpu"))
+        brand = vendor(brand_string.split(" ")[0]) if brand_string else ""
+        parts.append(part("CPU", clean_cpu_name(brand_string), brand or "Intel",
+                          fields={"cores": int(cores) if cores else None, "threads": int(threads) if threads else None,
+                                  "base_clock": ghz}, source="SPHardwareDataType"))
+
+    for g in raw.get("SPDisplaysDataType", []):
+        name = clean(g.get("sppci_model") or g.get("_name"))
+        if not name or is_virtual_gpu(name):
+            continue
+        builtin = apple_silicon and name.lower().startswith("apple")
+        brand = vendor(str(g.get("spdisplays_vendor") or g.get("sppci_vendor") or "").replace("sppci_vendor_", ""))
+        integrated = builtin or is_integrated_gpu(name) or "built" in str(g.get("sppci_bus", "")).lower()
+        parts.append(part("GPU", name, brand or vendor(name.split(" ")[0]), fields={
+            "chipset": strip_brand(name, brand), "gpu_form_factor": "Integrated" if integrated else "PCIe",
+            "vram": "" if builtin else size_text(g.get("spdisplays_vram") or g.get("spdisplays_vram_shared"))},
+            other=[("GPU cores", g.get("sppci_cores", ""))], source="SPDisplaysDataType"))
+        for d in g.get("spdisplays_ndrvs", []):
+            if "built-in" in str(d.get("spdisplays_display_type", "")).lower() or \
+                    str(d.get("spdisplays_connection_type", "")).lower() == "spdisplays_internal":
+                continue
+            dname = clean(d.get("_name"))
+            if not dname or dname.lower() in ("unknown display", "color lcd"):
+                continue
+            code = str(d.get("_spdisplays_display-vendor-id", "")).upper()
+            parts.append(part("Monitor", dname, vendor(dname.split(" ")[0]) or code,
+                              serial=d.get("_spdisplays_display-serial-number") or d.get("spdisplays_display_serial_number", ""),
+                              other=[("Resolution", clean(d.get("_spdisplays_resolution") or d.get("spdisplays_resolution"))),
+                                     ("Made in", d.get("_spdisplays_display-year", ""))], source="SPDisplaysDataType"))
+
+    mem = raw.get("SPMemoryDataType", [])
+    modules = [x for x in _walk_items(mem) if x.get("dimm_size") and "empty" not in str(x.get("dimm_size")).lower()]
+    if modules:
+        for x in modules:
+            speed = num(str(x.get("dimm_speed", "")).split(" ")[0])
+            cap = size_text(x.get("dimm_size"))
+            ram_type = clean(x.get("dimm_type"))
+            parts.append(part("RAM", ram_name(cap, ram_type, speed),
+                              ram_vendor(x.get("dimm_manufacturer"), x.get("dimm_part_number")),
+                              model=x.get("dimm_part_number"), serial=x.get("dimm_serial_number"),
+                              fields={"capacity": cap, "ram_type": ram_type, "ram_speed": speed,
+                                      "ram_module": "SODIMM" if "macbook" in computer["model"].lower() or
+                                      "mini" in computer["model"].lower() else ""},
+                              other=[("Slot", clean(x.get("_name")))], source="SPMemoryDataType"))
+        parts[:] = [p for p in parts if p["category"] != "RAM"] + group_ram([p for p in parts if p["category"] == "RAM"])
+    else:
+        top = mem[0] if mem else {}
+        cap = size_text(top.get("SPMemoryDataType") or hw.get("physical_memory"))
+        ram_type = clean(top.get("dimm_type"))
+        if cap:
+            parts.append(part("RAM", ram_name(cap, ram_type, None), vendor(top.get("dimm_manufacturer")),
+                              fields={"capacity": cap, "ram_type": ram_type,
+                                      "ram_module": "Soldered" if apple_silicon else ""},
+                              other=[("Note", "Built into the chip" if apple_silicon else "")], source="SPHardwareDataType"))
+
+    for section, bus in (("SPNVMeDataType", "NVMe"), ("SPSerialATADataType", "SATA")):
+        for d in _walk_items(raw.get(section, [])):
+            if not d.get("size_in_bytes") or not (d.get("device_model") or d.get("_name")):
+                continue
+            if "_items" in d and any(i.get("size_in_bytes") for i in d["_items"] if isinstance(i, dict)) \
+                    and not d.get("device_serial"):
+                continue  # a controller listing its drives, not a drive
+            medium = str(d.get("spsata_medium_type", "")).lower()
+            p = storage_part(d.get("device_model") or d.get("_name"), d.get("device_serial"), d.get("size_in_bytes"),
+                             bus, "ssd" if "solid" in medium else "hdd" if "rotational" in medium else "",
+                             d.get("device_revision"), section)
+            if p["model"].upper().startswith("APPLE"):
+                p["manufacturer"] = "Apple"
+                p["extra"].pop("storage_form_factor", None)
+                p["other"].append(["Note", "Built into the logic board"])
+            parts.append(p)
+    return computer, parts
+
+
+# --------------------------------------------------------------------------- Linux
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def collect_linux():
+    raw = {"cpuinfo": _read("/proc/cpuinfo"), "meminfo": _read("/proc/meminfo"),
+           "os_release": _read("/etc/os-release"), "dmi": {}}
+    for key in ("board_vendor", "board_name", "board_serial", "board_version", "sys_vendor", "product_name",
+                "product_serial", "bios_version"):
+        raw["dmi"][key] = _read(f"/sys/class/dmi/id/{key}").strip()
+    for name, cmd in (("lsblk", ["lsblk", "-J", "-b", "-d", "-o", "NAME,MODEL,SERIAL,SIZE,ROTA,TRAN,TYPE,VENDOR,REV"]),
+                      ("lspci", ["lspci", "-mm", "-nn"]),
+                      ("dmidecode", ["dmidecode", "-t", "memory"])):
+        try:
+            raw[name] = _run(cmd, timeout=30, stdin=subprocess.DEVNULL)
+        except (ScanError, OSError):
+            raw[name] = ""
+    return raw
+
+
+def parse_linux(raw):
+    parts, warnings = [], []
+    dmi = raw.get("dmi", {})
+    pretty = re.search(r'^PRETTY_NAME="?([^"\n]+)', raw.get("os_release", ""), re.M)
+    computer = {"os": pretty.group(1) if pretty else "Linux", "maker": vendor(dmi.get("sys_vendor")),
+                "model": clean(dmi.get("product_name")), "serial": clean_serial(dmi.get("product_serial"))}
+
+    cpus = {}
+    for block in raw.get("cpuinfo", "").split("\n\n"):
+        info = dict((k.strip(), v.strip()) for k, _, v in (line.partition(":") for line in block.splitlines()) if _)
+        if "model name" in info:
+            cpus.setdefault(info.get("physical id", "0"), []).append(info)
+    for threads in cpus.values():
+        info = threads[0]
+        cores = num(info.get("cpu cores"))
+        parts.append(part("CPU", clean_cpu_name(info["model name"]), info.get("vendor_id", ""),
+                          fields={"cores": int(cores) if cores else None, "threads": len(threads)},
+                          source="/proc/cpuinfo"))
+
+    if clean(dmi.get("board_name")):
+        parts.append(part("Motherboard", dmi["board_name"], dmi.get("board_vendor"), model=dmi["board_name"],
+                          serial=dmi.get("board_serial"), fields={"chipset": board_chipset(dmi["board_name"])},
+                          other=[("Revision", clean(dmi.get("board_version"))), ("BIOS", clean(dmi.get("bios_version")))],
+                          source="/sys/class/dmi"))
+
+    modules = []
+    for block in raw.get("dmidecode", "").split("\n\n"):
+        if "Memory Device" not in block:
+            continue
+        info = dict((k.strip(), v.strip()) for k, _, v in (line.partition(":") for line in block.splitlines()) if _)
+        cap = size_text(info.get("Size", ""))
+        if not cap:
+            continue  # empty slot
+        speed = num(info.get("Speed", "").split(" ")[0])
+        ram_type = clean(info.get("Type"))
+        modules.append(part("RAM", ram_name(cap, ram_type, speed), ram_vendor(info.get("Manufacturer"), info.get("Part Number")),
+                            model=info.get("Part Number"), serial=info.get("Serial Number"),
+                            fields={"capacity": cap, "ram_type": ram_type if ram_type in SMBIOS_MEMORY.values() else "",
+                                    "ram_speed": speed, "ram_module": {"DIMM": "DIMM", "SODIMM": "SODIMM"}.get(info.get("Form Factor"), "")},
+                            other=[("Slot", clean(info.get("Locator")))], source="dmidecode"))
+    if modules:
+        parts += group_ram(modules)
+    else:
+        total = re.search(r"MemTotal:\s+(\d+)\s*kB", raw.get("meminfo", ""))
+        if total:
+            gib = int(total.group(1)) * 1024 / 2 ** 30
+            nice = next((s for s in (2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512) if s >= gib), round(gib))
+            parts.append(part("RAM", f"{nice} GB total", fields={"capacity": f"{nice} GB"},
+                              other=[("Note", "Total memory only. Run the scan as root to see each stick.")],
+                              source="/proc/meminfo"))
+            warnings.append("Only total memory could be read: each RAM stick's details need root (sudo).")
+
+    for line in raw.get("lspci", "").splitlines():
+        fields = re.findall(r'"([^"]*)"', line)
+        if len(fields) < 3 or not re.search(r"VGA|3D controller|Display controller", fields[0]):
+            continue
+        chip_vendor = re.search(r"\[([0-9a-f]{4})\]$", fields[1])
+        brand = PCI_CHIP_VENDORS.get(chip_vendor.group(1).upper(), "") if chip_vendor else vendor(fields[1])
+        name = re.sub(r"\s*\[[0-9a-f]{4}\]$", "", fields[2])
+        bracket = re.search(r"\[([^\]]+)\]", name)  # 'AD104 [GeForce RTX 4070]' -> 'GeForce RTX 4070'
+        chip = bracket.group(1) if bracket else name
+        if is_virtual_gpu(f"{brand} {chip}"):
+            continue
+        card = ""
+        if len(fields) >= 5:
+            sub = re.search(r"\[([0-9a-f]{4})\]$", fields[4 if len(fields) > 5 else 3])
+            card = PCI_VENDORS.get(sub.group(1).upper(), "") if sub else ""
+        integrated = brand == "Intel" or is_integrated_gpu(chip)
+        parts.append(part("GPU", chip, brand if integrated else card or brand, fields={
+            "chipset": chip, "gpu_form_factor": "Integrated" if integrated else "PCIe"},
+            other=[("Note", "Built into the CPU. Skip it unless you track it separately." if integrated else "")],
+            source="lspci"))
+
+    try:
+        devices = json.loads(raw.get("lsblk") or "{}").get("blockdevices", [])
+    except ValueError:
+        devices = []
+    for d in devices:
+        if d.get("type") != "disk" or re.match(r"(loop|ram|zram|sr|fd|nbd|md|dm-)", d.get("name", "")):
+            continue
+        model = clean(d.get("model")) or clean(d.get("vendor"))
+        tran = (d.get("tran") or "").lower()
+        if not model or not num(d.get("size")) or re.search(r"virtual|qemu|vbox|vmware|^0x[0-9a-f]+$", model, re.I) \
+                or tran == "virtio" or d.get("name", "").startswith("vd"):
+            continue
+        bus = {"nvme": "NVMe", "sata": "SATA", "usb": "USB", "ata": "SATA", "sas": "SAS"}.get(tran, tran.upper())
+        rota = d.get("rota")
+        media = "hdd" if rota in (True, "1", 1) else "ssd" if rota in (False, "0", 0) else ""
+        parts.append(storage_part(model, d.get("serial"), d.get("size"), bus, media, d.get("rev"), "lsblk"))
+    return computer, parts, warnings
+
+
+# --------------------------------------------------------------------------- public
+
+def scan():
+    """Scan this computer. Raises ScanError if nothing at all could be read."""
+    system = platform.system()
+    warnings = []
+    if system == "Windows":
+        computer, parts = parse_windows(collect_windows())
+    elif system == "Darwin":
+        computer, parts = parse_macos(collect_macos())
+    elif system == "Linux":
+        computer, parts, warnings = parse_linux(collect_linux())
+    else:
+        raise ScanError(f"Scanning isn't supported on {system}.")
+    if not parts:
+        raise ScanError("No hardware details could be read on this computer.")
+    computer["hostname"] = platform.node()
+    computer.setdefault("os", system)
+    return {"format": SCAN_FORMAT, "version": SCAN_VERSION,
+            "scanned_at": datetime.now().isoformat(timespec="seconds"),
+            "computer": computer, "parts": parts, "warnings": warnings}
+
+
+def read_scan_file(path):
+    """Load a .pcscan file. Raises ValueError if it isn't one."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or data.get("format") != SCAN_FORMAT or not isinstance(data.get("parts"), list):
+        raise ValueError("This isn't a PC Parts Inventory scan file.")
+    for p in data["parts"]:
+        if not isinstance(p, dict):
+            raise ValueError("The scan file is damaged.")
+        p.setdefault("extra", {})
+        p.setdefault("other", [])
+    data.setdefault("computer", {})
+    data.setdefault("warnings", [])
+    return data
+
+
+def write_scan_file(data, path):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+if __name__ == "__main__":  # python pc_scan.py [out.pcscan] -> scan and print or save
+    result = scan()
+    if len(sys.argv) > 1:
+        write_scan_file(result, sys.argv[1])
+        print(f"Saved {len(result['parts'])} parts to {os.path.abspath(sys.argv[1])}")
+    else:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
