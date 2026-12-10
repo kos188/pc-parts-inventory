@@ -24,7 +24,7 @@ import pc_scan  # noqa: E402
 import sync_server  # noqa: E402
 
 TOKEN = "test-token"
-SCRIPT = ROOT / "server" / "scan_unraid.sh"
+SCRIPT = ROOT / "server" / "pcscan.sh"
 sync_server.Handler.log_message = lambda *a: None
 
 
@@ -312,7 +312,7 @@ class Server(unittest.TestCase):
         out = subprocess.run(["bash", "-c", client.scan_command()], capture_output=True, text=True, timeout=120,
                              env=env)
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("sent to the sync server", out.stdout)
+        self.assertIn("Scan of ", out.stdout)
         scans = client.scans()
         self.assertEqual(len(scans), 1)
         scan = client.fetch_scan(scans[0]["id"])

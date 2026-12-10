@@ -7,7 +7,7 @@ ENV PYTHONUNBUFFERED=1 \
     SYNC_TOKEN=""
 
 WORKDIR /app
-COPY sync_server.py scan_unraid.sh ./
+COPY sync_server.py pcscan.sh ./
 RUN mkdir -p /data
 
 VOLUME /data

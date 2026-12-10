@@ -36,7 +36,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install pyinstaller sv-ttk certifi pillow
-      - run: pyinstaller --noconfirm --onefile --windowed --collect-data sv_ttk --add-data "icons:icons" --add-data "server/scan_unraid.sh:server" --icon icon.png --name PC-Parts-Inventory pc_inventory.py
+      - run: pyinstaller --noconfirm --onefile --windowed --collect-data sv_ttk --add-data "icons:icons" --add-data "server/pcscan.sh:server" --icon icon.png --name PC-Parts-Inventory pc_inventory.py
       - uses: actions/upload-artifact@v6
         with:
           name: PC-Parts-Inventory-Windows

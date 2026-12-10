@@ -46,9 +46,9 @@ from urllib.parse import parse_qs, quote, urlparse
 
 APP_ID = "pc-parts-inventory-sync"
 API_VERSION = 3  # 2: /api/shared  3: /api/scans
-KEEP_SCANS = 20
+KEEP_SCANS = 50
 SCAN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$")
-SCAN_SCRIPT = Path(__file__).resolve().parent / "scan_unraid.sh"
+SCAN_SCRIPT = Path(__file__).resolve().parent / "pcscan.sh"
 BUILD_FILE_FORMAT = "pc-parts-inventory-build"
 MAX_BODY = 5 * 1024 * 1024
 UID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")

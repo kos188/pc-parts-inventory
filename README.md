@@ -3,10 +3,10 @@
 A desktop app for keeping track of your PC hardware and the builds it goes into. It runs on Windows, macOS and Linux.
 
 - Track every part: category, brand, model, serial number, condition, status, location, price and warranty.
-- Group parts into **builds**. Each build page shows every part in it, the total cost, and which core parts are missing.
+- Group parts into **builds**: desktops, laptops, mini PCs, servers, NAS boxes or single-board computers like a Raspberry Pi. Each build page shows every part in it, the total cost, and which core parts its type still needs.
 - Save a build as a `.pcbuild` file to share or archive it, and open other people's build files.
 - **Scan This PC:** reads the CPU, motherboard, RAM sticks, graphics cards, drives and monitors of the computer it runs on, then shows every part for you to check before anything is saved (see below).
-- **Scan Unraid Server:** paste one command into your Unraid server's terminal and its CPU, board, RAM, array drives (labelled parity, disk 1…, cache), boot flash, HBAs and 10GbE cards come back to the app for the same review (see below).
+- **Scan Another Computer:** run one command or a small script on a Raspberry Pi, an Unraid server or any Linux machine, at its terminal or over SSH, and its hardware comes back to the app for the same review (see below).
 - **Add from Listing:** copy a store page (Amazon, Newegg, eBay…) and paste it in; the app picks out the brand, model and specs for you to check (see below).
 - Import and export your parts as CSV.
 - **Sync builds between computers** (for example a desktop and a MacBook) through a small server you run in Docker or on Unraid.
@@ -79,28 +79,72 @@ opens the same review window. `python pc_scan.py my-pc.pcscan` does the same fro
 
 On Linux, RAM stick details need admin rights: the app asks for your password. Without it you get the total memory only.
 
-## Scanning an Unraid server
+## Scanning another computer (Raspberry Pi, Unraid, any Linux over SSH)
 
-Unraid has no desktop to run the app on, so **File → Scan Unraid Server…** gives you one line to paste into the
-server's terminal (the **>_** icon at the top right of Unraid's web page). It downloads a small read-only script
-from your sync server, runs it, and sends the results back. The app is watching, and the review window opens as soon
-as the scan arrives. Earlier scans stay on the sync server (the latest 20), and **Review Selected** opens one again.
+**File → Scan Another Computer (Pi, Unraid, SSH)…** scans machines that don't run the app: Raspberry Pis, an
+Unraid server, any Linux box. The scan goes through your sync server and opens in the same review window.
 
-Besides the CPU, board, RAM sticks and graphics cards (with VRAM and serial for NVIDIA cards, when the Nvidia
-driver plugin is installed), the scan labels each drive with its Unraid slot (**Parity**, **Array disk 1**,
-**Cache pool**…), marks the USB boot flash drive that holds your license, and lists HBA / RAID cards and 10GbE+
-network cards as **Other** parts. The board's own 1GbE / 2.5GbE ports and its management (IPMI) graphics are left out.
+**One machine:** the window shows one command. Paste it into the machine's terminal or an SSH session (on Unraid,
+the **>_** icon at the top right of its web page). It downloads the read-only scan script from your sync server,
+runs it, and sends the results back. Keep the window open: the review opens as soon as the scan arrives.
 
-The scan needs the sync server updated to this version (Docker tab → **Check for Updates**). If you don't use
-the sync server, click **Save Script…**, save `scan_unraid.sh` to the flash drive (the `flash` share, `\\tower\flash`),
-and in the terminal run:
+**Several machines, or no `curl` on them:** click **Save Script…**. It saves `pcscan.sh` with your sync server and
+token already filled in (keep it private: it holds the token). Its settings section at the top looks like this:
 
+```bash
+SYNC_URL="http://192.168.1.20:8765"   # your sync server: http://IP-or-name:port
+SYNC_TOKEN="…"                        # the sync token
+BUILD_TYPE=""    # desktop, laptop, mini-pc, server, nas, sbc (single-board computer, like a Raspberry Pi) or other.
+                 # Leave it empty to detect it.
+BUILD_NAME=""    # the build's name in the app. Empty: this machine's hostname.
 ```
-bash /boot/scan_unraid.sh > /boot/pcscan.txt
+
+Then run it on each machine. Copy it over, or send it straight from your own computer over SSH:
+
+```bash
+scp pcscan.sh pi@pi400: && ssh pi@pi400 bash pcscan.sh
+ssh pi@pi400 'bash -s' < pcscan.sh                                   # without copying it
+ssh pi@pi400 'bash -s -- --type sbc --name "Pi 400 (desk)"' < pcscan.sh   # settings as options
 ```
 
-Then **Open Scan File…** and pick `pcscan.txt` from the flash drive. The same script works on any Linux server
-(run it as root so RAM sticks and serials can be read).
+Every setting can be given as an option instead: `--url`, `--token`, `--type`, `--name`, and `--print` to print the
+scan instead of sending it (`bash pcscan.sh --print > scan.txt`, then **Open Scan File…** in the app; this is also
+how to scan without a sync server). On PCs and servers, run it with `sudo` so each RAM stick and the serial
+numbers can be read.
+
+The scan window lists the scans on the server (the latest 50), with a ✓ for those already reviewed, so several
+Pis can be scanned in one go and reviewed one by one with **Review Selected**.
+
+**What it finds:**
+
+- **Raspberry Pi and other ARM boards:** the board (model, revision and serial number), the chip (BCM2711 on a
+  Pi 4 / 400, with its cores and clock speed), the soldered RAM (size and type), the SD card or eMMC (maker,
+  size, serial), USB drives and connected monitors. Rockchip, Allwinner, Amlogic and other boards are read from the
+  device tree the same way.
+- **Unraid:** each drive is labelled with its slot (**Parity**, **Array disk 1**, **Cache pool**…), the USB boot flash
+  holding your license is marked, and HBA / RAID cards and 10GbE+ network cards are listed as **Other** parts.
+  NVIDIA cards get VRAM and serial number when the Nvidia driver plugin is installed.
+- **Any Linux PC:** CPU, board, RAM sticks, graphics (VRAM on AMD and NVIDIA), drives and monitors.
+
+The scan needs the sync server from version 1.4 (Docker tab → **Check for Updates**).
+
+## Build types
+
+Each build has a type: **Desktop**, **Laptop**, **Mini PC**, **Server**, **NAS**, **Single-board computer** or
+**Other**. Set it under **Rename / Notes…** on the build's page (or when making the build). The type decides which
+core parts the build page checks for:
+
+| Type | Core parts |
+|---|---|
+| Desktop, Server, NAS | CPU, CPU cooler, motherboard, RAM, storage, PSU, case |
+| Laptop, Mini PC | CPU, RAM, storage |
+| Single-board computer | the board, storage, PSU (a Raspberry Pi doesn't need a cooler or case to run) |
+| Other | no check |
+
+Scans fill the type in for you: from the chassis type on Windows and Linux, the model on a Mac, and the device tree
+on a Raspberry Pi (Unraid servers start as **NAS**). Change it in the review window before you finish, or set
+`BUILD_TYPE` in `pcscan.sh`. Build types sync between computers and are saved in `.pcbuild` files. Builds made
+before types existed are desktops.
 
 ## Adding a part from a store listing
 

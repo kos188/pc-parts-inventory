@@ -12,7 +12,7 @@ PYTHON="${PYTHON:-python3}"
 .buildenv/bin/python -m pip install -q --upgrade pip pyinstaller sv-ttk certifi
 
 .buildenv/bin/pyinstaller --noconfirm --onefile --windowed --collect-data sv_ttk \
-  --add-data "icons:icons" --add-data "server/scan_unraid.sh:server" \
+  --add-data "icons:icons" --add-data "server/pcscan.sh:server" \
   --name PC-Parts-Inventory pc_inventory.py
 
 case "$(uname -m)" in

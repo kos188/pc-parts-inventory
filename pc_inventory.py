@@ -40,7 +40,7 @@ if IS_LINUX and getattr(sys, "frozen", False):
     else:
         os.environ.pop("LD_LIBRARY_PATH", None)
 
-APP_VERSION = "1.4.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
+APP_VERSION = "1.5.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
 UPDATE_REPO = "kos188/pc-parts-inventory"
 
 
@@ -75,6 +75,17 @@ CATEGORIES = [
 ]
 # Parts every working PC needs (GPU is optional because of integrated graphics).
 CORE_PARTS = ["CPU", "CPU Cooler", "Motherboard", "RAM", "Storage", "PSU", "Case"]
+# What kind of machine a build is, and the parts it needs to be complete. A laptop's or mini PC's board, cooler,
+# case and power are the machine itself; a single-board computer (a Raspberry Pi) is its board.
+BUILD_TYPES = pc_scan.BUILD_TYPES
+BUILD_CORE_PARTS = {"Desktop": CORE_PARTS, "Server": CORE_PARTS, "NAS": CORE_PARTS,
+                    "Laptop": ["CPU", "RAM", "Storage"], "Mini PC": ["CPU", "RAM", "Storage"],
+                    "Single-board computer": ["Motherboard", "Storage", "PSU"], "Other": []}
+
+
+def build_kind(value):
+    """A build's type, tidied: one of BUILD_TYPES (builds from before types existed are desktops)."""
+    return pc_scan.build_type(value) or "Desktop"
 CONDITIONS = ["New", "Like New", "Used", "Refurbished", "Faulty"]
 STATUSES = ["In Stock", "Installed", "Reserved", "For Sale", "Sold", "RMA"]
 
@@ -124,7 +135,7 @@ DEFAULT_FIELDS = [
     {"key": "capacity", "label": "Capacity", "type": "size", "categories": ["RAM", "Storage"]},
     {"key": "ram_speed", "label": "Speed", "type": "number", "unit": "MT/s", "categories": ["RAM"]},
     {"key": "storage_type", "label": "Drive type", "type": "choice", "categories": ["Storage"],
-     "options": ["NVMe SSD", "SATA SSD", "HDD", "SSHD", "USB / External"]},
+     "options": ["NVMe SSD", "SATA SSD", "HDD", "SSHD", "USB / External", "SD card", "eMMC"]},
     {"key": "storage_form_factor", "label": "Form factor", "type": "choice", "categories": ["Storage"],
      "options": ["M.2 2280", "M.2 2242", "M.2 2230", "2.5\"", "3.5\"", "U.2", "mSATA"]},
     {"key": "board_form_factor", "label": "Form factor", "type": "choice", "categories": ["Motherboard", "Case"],
@@ -460,7 +471,7 @@ class Inventory:
         # uid: same build/part on every computer; sync_rev: server revision last synced;
         # dirty: count of local changes not yet sent to the server.
         add_cols("builds", [("uid", "TEXT"), ("updated_at", "TEXT"), ("sync_rev", "INTEGER"),
-                            ("dirty", "INTEGER NOT NULL DEFAULT 1")])
+                            ("dirty", "INTEGER NOT NULL DEFAULT 1"), ("kind", "TEXT NOT NULL DEFAULT ''")])
         for table in ("parts", "builds"):
             for (rowid,) in self.conn.execute(f"SELECT id FROM {table} WHERE uid IS NULL").fetchall():
                 self.conn.execute(f"UPDATE {table} SET uid = ? WHERE id = ?", (new_uid(), rowid))
@@ -698,11 +709,11 @@ class Inventory:
                     found[wanted[s.casefold()]] = r
         return found
 
-    def add_scanned(self, parts, build_name="", condition="Used", location="", notes="", build_id=None):
-        """Save reviewed parts from a scan or listing, in a new build (build_name), an existing one (build_id)
-        or neither. Returns (build_id or None, part ids)."""
+    def add_scanned(self, parts, build_name="", condition="Used", location="", notes="", build_id=None, kind=""):
+        """Save reviewed parts from a scan or listing, in a new build (build_name, of type kind), an existing
+        one (build_id) or neither. Returns (build_id or None, part ids)."""
         if build_id is None and build_name.strip():
-            build_id = self.create_build(self.unique_build_name(build_name), notes=notes)
+            build_id = self.create_build(self.unique_build_name(build_name), notes=notes, kind=kind)
         ids = []
         for p in parts:
             note = "\n".join(x for x in (p.get("notes", ""), notes) if x)
@@ -750,17 +761,20 @@ class Inventory:
         rows = self.conn.execute(self.PART_SELECT + " WHERE p.build_id = ?", (build_id,)).fetchall()
         return sorted(rows, key=cat_order)
 
-    def create_build(self, name, description="", notes=""):
+    def create_build(self, name, description="", notes="", kind=""):
         """Raises sqlite3.IntegrityError if the name is taken."""
         cur = self.conn.execute(
-            "INSERT INTO builds (name, description, notes, created_at, uid, updated_at, dirty) "
-            "VALUES (?, ?, ?, ?, ?, ?, 1)",
-            (name, description, notes, self._now(), new_uid(), self._utcnow()))
+            "INSERT INTO builds (name, description, notes, kind, created_at, uid, updated_at, dirty) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+            (name, description, notes, build_kind(kind), self._now(), new_uid(), self._utcnow()))
         self._touch(cur.lastrowid)
         self.conn.commit()
         return cur.lastrowid
 
-    def update_build(self, build_id, name, description, notes):
+    def update_build(self, build_id, name, description, notes, kind=None):
+        """kind=None keeps the build's type."""
+        if kind is not None:
+            self.conn.execute("UPDATE builds SET kind = ? WHERE id = ?", (build_kind(kind), build_id))
         self.conn.execute("UPDATE builds SET name = ?, description = ?, notes = ? WHERE id = ?",
                           (name, description, notes, build_id))
         self._touch(build_id)
@@ -800,6 +814,7 @@ class Inventory:
             "version": 1,
             "exported": self._now(),
             "name": b["name"],
+            "type": build_kind(b["kind"]),
             "description": b["description"] or "",
             "notes": b["notes"] or "",
             "parts": [{**{k: r[k] for k in FIELDS}, "extra": part_extra(r)} for r in self.build_parts(build_id)],
@@ -825,7 +840,8 @@ class Inventory:
     def import_build(self, data):
         self.merge_fields(data.get("fields"))
         build_id = self.create_build(self.unique_build_name(str(data.get("name", ""))),
-                                     str(data.get("description") or ""), str(data.get("notes") or ""))
+                                     str(data.get("description") or ""), str(data.get("notes") or ""),
+                                     kind=str(data.get("type") or ""))
         for part in data["parts"]:
             self.save({**part, "build_id": build_id})
         return build_id
@@ -834,7 +850,7 @@ class Inventory:
     def sync_doc(self, build_id):
         b = self.get_build(build_id)
         return {
-            "format": BUILD_FILE_FORMAT, "version": 1, "name": b["name"],
+            "format": BUILD_FILE_FORMAT, "version": 1, "name": b["name"], "type": build_kind(b["kind"]),
             "description": b["description"] or "", "notes": b["notes"] or "",
             "parts": [{"uid": r["uid"], **{k: r[k] for k in FIELDS}, "extra": part_extra(r)}
                       for r in self.build_parts(build_id)],
@@ -853,16 +869,18 @@ class Inventory:
         if other is not None and (b is None or other["id"] != b["id"]):
             name = self.unique_build_name(name)
         desc, notes = str(doc.get("description") or ""), str(doc.get("notes") or "")
+        # An app older than build types sends none: keep the type we have.
+        kind = build_kind(doc["type"]) if doc.get("type") else (b["kind"] if b is not None else "") or "Desktop"
         if b is None:
             build_id = self.conn.execute(
-                "INSERT INTO builds (name, description, notes, created_at, uid, updated_at, sync_rev, dirty) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-                (name, desc, notes, self._now(), uid, updated_at, rev)).lastrowid
+                "INSERT INTO builds (name, description, notes, kind, created_at, uid, updated_at, sync_rev, dirty) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                (name, desc, notes, kind, self._now(), uid, updated_at, rev)).lastrowid
         else:
             build_id = b["id"]
-            self.conn.execute("UPDATE builds SET name = ?, description = ?, notes = ?, updated_at = ?, "
+            self.conn.execute("UPDATE builds SET name = ?, description = ?, notes = ?, kind = ?, updated_at = ?, "
                               "sync_rev = ?, dirty = 0 WHERE id = ?",
-                              (name, desc, notes, updated_at, rev, build_id))
+                              (name, desc, notes, kind, updated_at, rev, build_id))
 
         def key(p):
             return tuple(str(p.get(k) or "").strip().lower()
@@ -1055,7 +1073,7 @@ class SyncClient:
             reason = getattr(e, "reason", e)
             raise SyncError(f"Can't reach the sync server at {self.url} ({reason})") from e
 
-    # ---- hardware scans sent by scan_unraid.sh (server API 3)
+    # ---- hardware scans sent by pcscan.sh (server API 3)
     def server_api(self):
         status, info = self.request("GET", "/api/health")
         if info.get("app") != "pc-parts-inventory-sync":
@@ -1841,12 +1859,12 @@ def part_values(row, columns, fields=()):
     return out
 
 
-def build_summary(rows):
-    """(units, total cost, missing core categories) for a list of parts."""
+def build_summary(rows, kind="Desktop"):
+    """(units, total cost, missing core categories) for a list of parts in a build of this type."""
     units = sum(r["quantity"] for r in rows)
     total = sum((r["price"] or 0) * r["quantity"] for r in rows)
     have = {r["category"] for r in rows}
-    return units, total, [c for c in CORE_PARTS if c not in have]
+    return units, total, [c for c in BUILD_CORE_PARTS[build_kind(kind)] if c not in have]
 
 
 def bind_delete_key(window, func):
@@ -2353,18 +2371,28 @@ class BuildInfoDialog(Dialog):
         self.name = tk.StringVar(value=initial.get("name", ""))
         name_entry = ttk.Entry(body, textvariable=self.name, width=50)
         name_entry.grid(row=0, column=1, sticky="ew", pady=3)
-        ttk.Label(body, text="Short description").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 8))
+        ttk.Label(body, text="Type").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 8))
+        type_row = ttk.Frame(body)
+        type_row.grid(row=1, column=1, sticky="ew", pady=3)
+        self.kind = tk.StringVar(value=build_kind(initial.get("kind")))
+        ttk.Combobox(type_row, textvariable=self.kind, values=BUILD_TYPES, state="readonly",
+                     width=22).pack(side="left")
+        self.core_lbl = ttk.Label(type_row, foreground=C("muted"))
+        self.core_lbl.pack(side="left", padx=(10, 0))
+        self.kind.trace_add("write", lambda *a: self.show_core())
+        self.show_core()
+        ttk.Label(body, text="Short description").grid(row=2, column=0, sticky="w", pady=3, padx=(0, 8))
         self.desc = tk.StringVar(value=initial.get("description", ""))
-        ttk.Entry(body, textvariable=self.desc).grid(row=1, column=1, sticky="ew", pady=3)
-        ttk.Label(body, text="Notes").grid(row=2, column=0, sticky="nw", pady=3)
+        ttk.Entry(body, textvariable=self.desc).grid(row=2, column=1, sticky="ew", pady=3)
+        ttk.Label(body, text="Notes").grid(row=3, column=0, sticky="nw", pady=3)
         self.notes = make_text(body, height=6, width=50, wrap="word")
-        self.notes.grid(row=2, column=1, sticky="nsew", pady=3)
+        self.notes.grid(row=3, column=1, sticky="nsew", pady=3)
         self.notes.insert("1.0", initial.get("notes", ""))
-        body.rowconfigure(2, weight=1)
+        body.rowconfigure(3, weight=1)
         ttk.Label(body, text="e.g. \"Main gaming rig\", \"Living-room HTPC\", \"Kid's first PC\"",
-                  foreground=C("muted")).grid(row=3, column=1, sticky="w")
+                  foreground=C("muted")).grid(row=4, column=1, sticky="w")
         buttons = ttk.Frame(body)
-        buttons.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        buttons.grid(row=5, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
         ttk.Button(buttons, text="Save", command=self.on_save).pack(side="right", padx=6)
         self.bind("<Return>", lambda e: self.on_save() if e.widget is not self.notes else None)
@@ -2374,9 +2402,13 @@ class BuildInfoDialog(Dialog):
         name = self.name.get().strip()
         if not name:
             return messagebox.showerror("Missing name", "Please give the build a name.", parent=self)
-        self.result = {"name": name, "description": self.desc.get().strip(),
+        self.result = {"name": name, "description": self.desc.get().strip(), "kind": self.kind.get(),
                        "notes": self.notes.get("1.0", "end").strip()}
         self.destroy()
+
+    def show_core(self):
+        core = BUILD_CORE_PARTS[build_kind(self.kind.get())]
+        self.core_lbl.config(text="Core parts: " + ", ".join(core) if core else "No core-parts check")
 
 
 class SyncSettingsDialog(Dialog):
@@ -2593,7 +2625,8 @@ class ScanReviewDialog(Dialog):
         self.row_vars = []  # (row, use_var, value_var) for the part on show
         body = self.body
 
-        machine = " ".join(x for x in (comp.get("maker"), comp.get("model")) if x)
+        maker, model = comp.get("maker") or "", comp.get("model") or ""
+        machine = model if maker and model.lower().startswith(maker.lower()) else " ".join(x for x in (maker, model) if x)
         when = str(scan.get("scanned_at") or "")[:16].replace("T", " ")
         if listing:
             ttk.Label(body, text="Part from a listing", font=("Segoe UI", 14, "bold")).pack(anchor="w")
@@ -2615,22 +2648,30 @@ class ScanReviewDialog(Dialog):
         opts = ttk.Frame(bottom)
         opts.pack(fill="x")
         self.use_build = tk.BooleanVar(value=not listing)
-        self.build_name = tk.StringVar(value="" if listing else self.db.unique_build_name(self.host))
+        comp = scan.get("computer") or {}
+        self.build_name = tk.StringVar(value="" if listing else
+                                       self.db.unique_build_name(comp.get("build_name") or self.host))
+        self.build_kind = tk.StringVar(value=build_kind(comp.get("type")))
         self.existing_build = tk.StringVar(value="(none)")
         if listing:
             ttk.Label(opts, text="Build:").pack(side="left")
             ttk.Combobox(opts, textvariable=self.existing_build, state="readonly", width=22,
                          values=["(none)", *[b["name"] for b in self.db.builds()]]).pack(side="left", padx=(4, 16))
         else:
+            def toggle():
+                state = "normal" if self.use_build.get() else "disabled"
+                build_entry.config(state=state)
+                kind_box.config(state="readonly" if self.use_build.get() else "disabled")
             ttk.Checkbutton(opts, text="Put the added parts in a new build:", variable=self.use_build,
-                            command=lambda: build_entry.config(state="normal" if self.use_build.get() else "disabled")
-                            ).pack(side="left")
-            build_entry = ttk.Entry(opts, textvariable=self.build_name, width=24)
-            build_entry.pack(side="left", padx=(4, 16))
+                            command=toggle).pack(side="left")
+            build_entry = ttk.Entry(opts, textvariable=self.build_name, width=18)
+            build_entry.pack(side="left", padx=(4, 4))
+            kind_box = ttk.Combobox(opts, textvariable=self.build_kind, values=BUILD_TYPES, state="readonly", width=19)
+            kind_box.pack(side="left", padx=(0, 12))
         ttk.Label(opts, text="Condition:").pack(side="left")
         self.condition = tk.StringVar(value="New" if listing else "Used")
         ttk.Combobox(opts, textvariable=self.condition, values=CONDITIONS, state="readonly",
-                     width=11).pack(side="left", padx=(4, 16))
+                     width=10).pack(side="left", padx=(4, 12))
         ttk.Label(opts, text="Location:").pack(side="left")
         self.location = tk.StringVar()
         AutocompleteCombobox(opts, textvariable=self.location, values=self.db.known_values("location"),
@@ -2923,7 +2964,8 @@ class ScanReviewDialog(Dialog):
         build = self.build_name.get().strip() if self.use_build.get() else ""
         when = str(self.scan.get("scanned_at") or "")[:10]
         note = f"Added from a scan of {self.host}" + (f" on {when}" if when else "") + "."
-        self.result = self.db.add_scanned(parts, build, self.condition.get(), self.location.get().strip(), note)
+        self.result = self.db.add_scanned(parts, build, self.condition.get(), self.location.get().strip(), note,
+                                          kind=self.build_kind.get())
         self.destroy()
 
 
@@ -3011,58 +3053,77 @@ class BookmarkletDialog(Dialog):
         messagebox.showinfo("Copied", "Now paste it as the URL of a new bookmark.", parent=self)
 
 
-class UnraidScanDialog(Dialog):
-    """Scan an Unraid server (or any Linux box): run one command there, the scan comes back through the sync
-    server. Without a sync server: save the script, run it into a file, open the file. result = scan dict."""
+def scan_script(url="", token=""):
+    """pcscan.sh, with the sync server's address and token filled in if given."""
+    text = resource_path("server/pcscan.sh").read_text(encoding="utf-8")
+    if url:
+        text = re.sub(r'^SYNC_URL=""', lambda m: f"SYNC_URL={shlex.quote(url)}", text, count=1, flags=re.M)
+    if token:
+        text = re.sub(r'^SYNC_TOKEN=""', lambda m: f"SYNC_TOKEN={shlex.quote(token)}", text, count=1, flags=re.M)
+    return text
+
+
+class RemoteScanDialog(Dialog):
+    """Scan another computer (a Raspberry Pi, an Unraid server, any Linux machine over SSH): run the scan script
+    there, and the scan comes back through the sync server. Without a sync server: run the script into a file
+    and open the file. result = scan dict."""
 
     POLL_MS = 3000
 
     def __init__(self, app):
-        super().__init__(app, "Scan Unraid Server")
+        super().__init__(app, "Scan Another Computer")
         self.app, self.db = app, app.db
         self.client = None
         self.known = None  # scan ids already on the server when the window opened
         self.work = queue.Queue()
         self.busy = False
+        self.opened = None  # the scan being read, to mark it reviewed
         body = self.body
-        ttk.Label(body, text="Scan an Unraid server", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        ttk.Label(body, text="Scan another computer", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        ttk.Label(body, foreground=C("muted"), text="A Raspberry Pi, an Unraid server or any Linux machine, "
+                  "at its own terminal or over SSH.").pack(anchor="w")
         url, token = self.db.setting("sync_url"), self.db.setting("sync_token")
         if url:
             self.client = SyncClient(self.db.path, url, token)
-            ttk.Label(body, justify="left", wraplength=660, text=(
-                "1. On the server, open a terminal (in Unraid's web page, the >_ icon at the top right).\n"
-                "2. Paste this command and press Enter. It reads the hardware (nothing is changed) "
-                "and sends the results to your sync server.\n"
-                "3. Keep this window open: the scan opens here for review as soon as it arrives."
-            )).pack(anchor="w", pady=(4, 8))
+            ttk.Label(body, justify="left", wraplength=680, text=(
+                "Paste this into the machine's terminal or an SSH session (on Unraid, the >_ icon at the top "
+                "right of its web page). It reads the hardware, changes nothing, and sends the scan to your "
+                "sync server. Keep this window open: the scan opens here for review as soon as it arrives."
+            )).pack(anchor="w", pady=(8, 6))
             row = ttk.Frame(body)
             row.pack(fill="x")
-            cmd = make_text(row, height=3, width=70, wrap="word")
+            cmd = make_text(row, height=3, width=72, wrap="word")
             cmd.insert("1.0", self.client.scan_command())
             cmd.config(state="disabled")
             cmd.pack(side="left", fill="x", expand=True)
             ttk.Button(row, text="Copy", command=self.copy).pack(side="left", padx=(6, 0), anchor="n")
+            ttk.Label(body, justify="left", wraplength=680, foreground=C("muted"), text=(
+                "Several machines, or no curl on them? “Save Script…” saves pcscan.sh with your server and token "
+                "filled in. Set the build type and name at its top, copy it over and run  bash pcscan.sh,  or "
+                "from this computer:  ssh pi@pi400 'bash -s' < pcscan.sh.  Use sudo on PCs and servers so RAM "
+                "sticks and serial numbers can be read."
+            )).pack(anchor="w", pady=(6, 0))
             self.status = ttk.Label(body, text="Connecting to the sync server…", foreground=C("muted"))
-            self.status.pack(anchor="w", pady=(6, 10))
-            ttk.Label(body, text="Earlier scans on the server:").pack(anchor="w")
+            self.status.pack(anchor="w", pady=(6, 8))
+            ttk.Label(body, text="Scans on the server:").pack(anchor="w")
             frame = ttk.Frame(body)
             frame.pack(fill="both", expand=True, pady=(2, 0))
-            self.tree = ttk.Treeview(frame, columns=("host", "when"), show="headings", height=5, selectmode="browse")
-            self.tree.heading("host", text="Server")
-            self.tree.heading("when", text="Received")
-            self.tree.column("host", width=260)
-            self.tree.column("when", width=260)
+            self.tree = ttk.Treeview(frame, columns=("host", "when", "done"), show="headings", height=6,
+                                     selectmode="browse")
+            for col, text, width in (("host", "Computer", 240), ("when", "Received", 180), ("done", "Reviewed", 110)):
+                self.tree.heading(col, text=text)
+                self.tree.column(col, width=width)
             self.tree.pack(side="left", fill="both", expand=True)
             self.tree.bind("<Double-1>", lambda e: self.open_selected())
         else:
-            ttk.Label(body, justify="left", wraplength=660, text=(
-                "Set up the sync server (File → Sync Settings…) and this becomes one command to paste "
-                "into the server's terminal. Without it:\n\n"
-                "1. Click “Save Script…” and save scan_unraid.sh to the flash drive "
-                "(the “flash” share, \\\\tower\\flash, if it's shared).\n"
-                "2. In Unraid's terminal run:   bash /boot/scan_unraid.sh > /boot/pcscan.txt\n"
-                "3. Click “Open Scan File…” and pick pcscan.txt from the flash drive."
-            )).pack(anchor="w", pady=(4, 8))
+            ttk.Label(body, justify="left", wraplength=680, text=(
+                "Set up the sync server (File → Sync Settings…) and scans come back here by themselves. Without it:\n\n"
+                "1. Click “Save Script…” and copy pcscan.sh to the machine (with scp, a USB stick, or on Unraid the "
+                "flash drive: the “flash” share, \\\\tower\\flash).\n"
+                "2. There, run:   bash pcscan.sh --print > scan.txt     (on Unraid: "
+                "bash /boot/pcscan.sh --print > /boot/scan.txt)\n"
+                "3. Bring scan.txt back and click “Open Scan File…”."
+            )).pack(anchor="w", pady=(8, 8))
         buttons = ttk.Frame(body)
         buttons.pack(side="bottom", fill="x", pady=(10, 0))
         ttk.Button(buttons, text="Save Script…", command=self.save_script).pack(side="left")
@@ -3073,6 +3134,17 @@ class UnraidScanDialog(Dialog):
             self.refresh()
             self.after(100, self.poll)
         self.run()
+
+    # ---- which scans have been through the review window (kept on this computer)
+    def reviewed(self):
+        try:
+            return set(json.loads(self.db.setting("reviewed_scans", "[]")))
+        except ValueError:
+            return set()
+
+    def mark_reviewed(self, scan_id, on_server):
+        keep = (self.reviewed() & set(on_server)) | {scan_id}  # forget scans the server has dropped
+        self.db.set_setting("reviewed_scans", json.dumps(sorted(keep)))
 
     # ---- talking to the server (on a thread; results come back through self.work)
     def refresh(self):
@@ -3092,6 +3164,7 @@ class UnraidScanDialog(Dialog):
 
     def fetch(self, scan_id):
         self.busy = True
+        self.opened = scan_id
         self.status.config(text="Reading the scan…", foreground="")
 
         def job():
@@ -3111,6 +3184,7 @@ class UnraidScanDialog(Dialog):
                 if kind == "error":
                     self.status.config(text=value, foreground=C("error"))
                 elif kind == "scan":
+                    self.mark_reviewed(self.opened, self.known or ())
                     self.result = value
                     return self.destroy()
                 else:
@@ -3132,6 +3206,8 @@ class UnraidScanDialog(Dialog):
                 self.known.update(new)  # once each, even if it can't be read
                 return self.fetch(new[0])
         self.known = set(ids)
+        done = self.reviewed()
+        selected = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         for s in scans:
             when = s.get("received_at", "")
@@ -3139,14 +3215,18 @@ class UnraidScanDialog(Dialog):
                 when = datetime.fromisoformat(when).astimezone().strftime("%Y-%m-%d %H:%M")
             except ValueError:
                 pass
-            self.tree.insert("", "end", iid=s["id"], values=(s.get("host") or "(unknown)", when))
-        self.status.config(text="Waiting for the scan… (run the command above on the server)", foreground=C("muted"))
+            self.tree.insert("", "end", iid=s["id"], values=(s.get("host") or "(unknown)", when,
+                                                             "✓" if s["id"] in done else ""))
+        if selected and self.tree.exists(selected[0]):
+            self.tree.selection_set(selected[0])
+        self.status.config(text="Waiting for a scan… (run the command above on the other computer)",
+                           foreground=C("muted"))
 
     # ---- buttons
     def copy(self):
         self.clipboard_clear()
         self.clipboard_append(self.client.scan_command())
-        self.status.config(text="Copied. Paste it into the server's terminal.", foreground="")
+        self.status.config(text="Copied. Paste it into the other computer's terminal.", foreground="")
 
     def open_selected(self):
         sel = self.tree.selection()
@@ -3155,17 +3235,22 @@ class UnraidScanDialog(Dialog):
         self.fetch(sel[0])
 
     def save_script(self):
-        path = filedialog.asksaveasfilename(parent=self, initialfile="scan_unraid.sh", defaultextension=".sh",
+        path = filedialog.asksaveasfilename(parent=self, initialfile="pcscan.sh", defaultextension=".sh",
                                             filetypes=[("Shell script", "*.sh"), ("All files", "*.*")])
         if not path:
             return
+        url, token = (self.client.url, self.client.token) if self.client else ("", "")
         try:
-            script = resource_path("server/scan_unraid.sh").read_text(encoding="utf-8")
             with open(path, "w", encoding="utf-8", newline="\n") as f:  # bash chokes on Windows line endings
-                f.write(script)
+                f.write(scan_script(url, token))
+            if token and hasattr(os, "chmod"):
+                os.chmod(path, 0o600)  # it holds the sync token
         except OSError as e:
             return messagebox.showerror("Couldn't save the script", str(e), parent=self)
-        messagebox.showinfo("Saved", f"Saved to\n{path}", parent=self)
+        extra = ("\n\nYour sync server and token are filled in, so keep the file private." if token else
+                 "\n\nYour sync server is filled in." if url else "")
+        messagebox.showinfo("Saved", f"Saved to\n{path}{extra}\n\nAt its top you can set the build type "
+                            "(desktop, laptop, mini-pc, server, nas, sbc) and name.", parent=self)
 
     def open_file(self):
         path = filedialog.askopenfilename(parent=self, filetypes=[
@@ -3197,9 +3282,10 @@ class BuildListView(ttk.Frame):
         self.total_lbl = ttk.Label(self, font=("Segoe UI", 11, "bold"))
         self.total_lbl.pack(anchor="e", pady=(6, 0))
 
-    def show(self, name, description, notes, rows, ids=None, fields=()):
+    def show(self, name, description, notes, rows, ids=None, fields=(), kind="Desktop"):
+        kind = build_kind(kind)
         self.title_lbl.config(text=name)
-        text = description or ""
+        text = kind + (f"  •  {description}" if description else "")
         if notes:
             text += ("\n\n" if text else "") + notes
         self.desc_lbl.config(text=text)
@@ -3209,15 +3295,18 @@ class BuildListView(ttk.Frame):
             tags = ("faulty",) if r["condition"] == "Faulty" or r["status"] == "RMA" else ()
             self.tree.insert("", "end", iid=str(ids[i]) if ids else None,
                              values=part_values(r, BUILD_COLUMNS, fields), tags=tags)
-        units, total, missing = build_summary(rows)
+        units, total, missing = build_summary(rows, kind)
+        core = BUILD_CORE_PARTS[kind]
         if not rows:
             self.check_lbl.config(text="This build has no parts yet.", foreground=C("muted"))
         elif missing:
             self.check_lbl.config(text="Missing core parts: " + ", ".join(missing), foreground=C("warn"))
-        else:
+        elif core:
             self.check_lbl.config(text="✓ Has all the core parts (" + ", ".join(
-                                      c if c in ("CPU", "RAM", "PSU") else c.lower() for c in CORE_PARTS) + ")",
+                                      c if c in ("CPU", "RAM", "PSU") else c.lower() for c in core) + ")",
                                   foreground=C("ok"))
+        else:
+            self.check_lbl.config(text="", foreground=C("muted"))
         self.total_lbl.config(text=f"{len(rows)} line(s)  •  {units} item(s)  •  Total spent: {money(total)}")
         if not self.tree.saved_layout:  # until you size the columns yourself, fit them to the parts
             fit_all_columns(self.tree)
@@ -3256,7 +3345,8 @@ class BuildWindow(tk.Toplevel):
         self.name = b["name"]
         self.title(f"Build – {b['name']}")
         rows = self.db.build_parts(self.build_id)
-        self.view.show(b["name"], b["description"], b["notes"], rows, [r["id"] for r in rows], self.db.fields())
+        self.view.show(b["name"], b["description"], b["notes"], rows, [r["id"] for r in rows], self.db.fields(),
+                       kind=b["kind"])
 
     def selected(self):
         return [int(i) for i in self.view.tree.selection()]
@@ -3283,7 +3373,7 @@ class BuildWindow(tk.Toplevel):
         info = BuildInfoDialog(self, "Edit Build", b).result
         if info:
             try:
-                self.db.update_build(self.build_id, info["name"], info["description"], info["notes"])
+                self.db.update_build(self.build_id, info["name"], info["description"], info["notes"], info["kind"])
             except sqlite3.IntegrityError:
                 return messagebox.showerror("Name taken", "Another build already has that name.", parent=self)
             self.app.data_changed()
@@ -3324,7 +3414,8 @@ class BuildFileViewer(tk.Toplevel):
         have = {f["key"] for f in app.db.fields()}
         fields = [*app.db.fields(), *(f for f in clean_fields(data.get("fields")) if f["key"] not in have)]
         view.show(str(data.get("name") or "Untitled build"), str(data.get("description") or ""),
-                  str(data.get("notes") or ""), sorted(data["parts"], key=cat_order), fields=fields)
+                  str(data.get("notes") or ""), sorted(data["parts"], key=cat_order), fields=fields,
+                  kind=str(data.get("type") or ""))
 
     def import_it(self):
         if not messagebox.askyesno(
@@ -3412,7 +3503,7 @@ class App(tk.Tk):
         m = tk.Menu(menubar, tearoff=0)
         m.add_command(label="Open Build File…", accelerator=f"{mod}+O", command=self.open_build_file)
         m.add_command(label="Open Scan File…", command=self.open_scan_file)
-        m.add_command(label="Scan Unraid Server…", command=self.scan_unraid)
+        m.add_command(label="Scan Another Computer (Pi, Unraid, SSH)…", command=self.scan_remote)
         m.add_separator()
         m.add_command(label="Import Parts from CSV…", command=self.import_csv)
         m.add_command(label="Export All Parts to CSV…", command=self.export_csv)
@@ -3845,7 +3936,7 @@ class App(tk.Tk):
         if not info:
             return None
         try:
-            build_id = self.db.create_build(info["name"], info["description"], info["notes"])
+            build_id = self.db.create_build(info["name"], info["description"], info["notes"], info["kind"])
         except sqlite3.IntegrityError:
             messagebox.showerror("Name taken", f"You already have a build called “{info['name']}”.")
             return None
@@ -3921,8 +4012,8 @@ class App(tk.Tk):
             build_id, ids = result
             self.data_changed(select_id=ids[0] if ids else None)
 
-    def scan_unraid(self):
-        data = UnraidScanDialog(self).result
+    def scan_remote(self):
+        data = RemoteScanDialog(self).result
         if data:
             self.review_scan(data)
 
@@ -4137,8 +4228,11 @@ class App(tk.Tk):
             "• Right-click parts to add them to a build or take them out.\n"
             "• “Scan This PC” reads this computer's CPU, board, RAM, graphics, drives and monitors. "
             "You check each part (untick or fix any detail) and choose Add or Skip before anything is saved.\n"
-            "• File → Scan Unraid Server gives you one command to paste into the server's terminal; "
-            "its hardware comes back here for the same review.\n"
+            "• File → Scan Another Computer: one command (or a script) to run on a Raspberry Pi, an Unraid "
+            "server or any Linux machine, over SSH or at its terminal; its hardware comes back here for the same "
+            "review.\n"
+            "• Each build has a type (desktop, laptop, mini PC, server, NAS, single-board computer), which sets "
+            "the core parts it's checked for. Change it with Rename / Notes… on the build's page.\n"
             "• “Add from Listing” reads a part from a store page you've copied (Ctrl+A, Ctrl+C) and pasted in.\n\n"
             "Finding parts\n"
             "• The button next to the search box picks which fields search looks in. "

@@ -296,7 +296,8 @@ $vram = @(Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e
   ForEach-Object { [pscustomobject]@{ DriverDesc = $_.DriverDesc; Bytes = $_.'HardwareInformation.qwMemorySize';
                                      MatchingDeviceId = $_.MatchingDeviceId } })
 [pscustomobject]@{
-  system   = Q Win32_ComputerSystem Manufacturer, Model, SystemType
+  system   = Q Win32_ComputerSystem Manufacturer, Model, SystemType, PCSystemType
+  chassis  = Q Win32_SystemEnclosure ChassisTypes
   os       = Q Win32_OperatingSystem Caption, Version
   bios     = Q Win32_BIOS SerialNumber, SMBIOSBIOSVersion
   cpu      = Q Win32_Processor Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, SocketDesignation
@@ -347,6 +348,9 @@ def parse_windows(raw):
     bios = (as_list(raw.get("bios")) or [{}])[0]
     computer = {"os": clean(os_info.get("Caption")), "maker": vendor(system.get("Manufacturer")),
                 "model": clean(system.get("Model")), "serial": clean_serial(bios.get("SerialNumber"))}
+    chassis = [c for e in as_list(raw.get("chassis")) for c in as_list(e.get("ChassisTypes"))]
+    computer["type"] = next((t for t in map(chassis_build_type, chassis) if t), "") or \
+        {2: "Laptop", 4: "Server", 5: "Server", 7: "Server"}.get(int(num(system.get("PCSystemType")) or 0), "")
 
     for c in as_list(raw.get("cpu")):
         brand = vendor(c.get("Manufacturer"))
@@ -508,6 +512,7 @@ def parse_macos(raw):
     computer = {"os": clean(sw.get("os_version")), "maker": "Apple",
                 "model": " ".join(x for x in (clean(hw.get("machine_name")), clean(hw.get("machine_model"))) if x),
                 "serial": clean_serial(hw.get("serial_number"))}
+    computer["type"] = mac_build_type(computer["model"])
     apple_silicon = bool(hw.get("chip_type"))
 
     if apple_silicon:
@@ -595,6 +600,43 @@ def parse_macos(raw):
     return computer, parts
 
 
+# --------------------------------------------------------------------------- build types
+
+BUILD_TYPES = ["Desktop", "Laptop", "Mini PC", "Server", "NAS", "Single-board computer", "Other"]
+# The words pcscan.sh takes (BUILD_TYPE / --type), and a few more ways of saying them.
+BUILD_TYPE_WORDS = {"desktop": "Desktop", "pc": "Desktop", "tower": "Desktop", "workstation": "Desktop",
+                    "laptop": "Laptop", "notebook": "Laptop", "mini-pc": "Mini PC", "minipc": "Mini PC",
+                    "mini": "Mini PC", "server": "Server", "nas": "NAS", "sbc": "Single-board computer",
+                    "single-board computer": "Single-board computer", "pi": "Single-board computer",
+                    "other": "Other"}
+
+
+def build_type(text):
+    """'sbc' / 'Mini PC' / 'laptop' -> one of BUILD_TYPES; '' if it isn't one."""
+    t = clean(text).lower()
+    return next((b for b in BUILD_TYPES if b.lower() == t), BUILD_TYPE_WORDS.get(t, ""))
+
+
+def chassis_build_type(code):
+    """SMBIOS chassis type number -> build type ('' if it doesn't say)."""
+    c = int(num(code) or 0)
+    if c in (8, 9, 10, 14, 30, 31, 32):  # portable, laptop, notebook, sub notebook, tablet, convertible, detachable
+        return "Laptop"
+    if c in (17, 23, 25, 28, 29):  # main server chassis, rack mount, multi-system, blade
+        return "Server"
+    if c in (35, 36):  # mini PC, stick PC
+        return "Mini PC"
+    if c in (3, 4, 5, 6, 7, 13, 15, 16, 24):  # desktop, low profile, pizza box, (mini) tower, all-in-one...
+        return "Desktop"
+    return ""
+
+
+def mac_build_type(model):
+    m = (model or "").lower()
+    return ("Laptop" if "macbook" in m else "Mini PC" if "mac mini" in m else
+            "Desktop" if re.search(r"imac|mac pro|mac studio", m) else "")
+
+
 # --------------------------------------------------------------------------- Linux
 
 def _read(path):
@@ -625,12 +667,25 @@ def _lines_ok(cmd, **kw):
 def collect_linux(elevate=False):
     """elevate: if not root, ask for the admin password (pkexec) to run dmidecode. Only dmidecode runs as root."""
     raw = {"cpuinfo": _read("/proc/cpuinfo"), "meminfo": _read("/proc/meminfo"),
-           "os_release": _read("/etc/os-release"), "dmi": {}}
+           "os_release": _read("/etc/os-release"), "dmi": {},
+           "device_tree_model": _read("/proc/device-tree/model").replace("\0", ""),
+           "device_tree_compatible": _read("/proc/device-tree/compatible").replace("\0", "\n"),
+           "device_tree_serial": _read("/proc/device-tree/serial-number").replace("\0", "")}
     for key in ("board_vendor", "board_name", "board_serial", "board_version", "sys_vendor", "product_name",
-                "product_serial", "bios_version"):
+                "product_serial", "bios_version", "chassis_type"):
         raw["dmi"][key] = _read(f"/sys/class/dmi/id/{key}").strip()
     raw["lsblk"] = _lines_ok(["lsblk", "-J", "-b", "-d", "-o", "NAME,MODEL,SERIAL,SIZE,ROTA,TRAN,TYPE,VENDOR,REV"])
     raw["lspci"] = _lines_ok(["lspci", "-mm", "-nn"])
+    raw["lscpu"] = _lines_ok(["lscpu"], env={**os.environ, "LC_ALL": "C"})
+    raw["power_supply"] = "\n".join(sorted(os.listdir("/sys/class/power_supply"))) \
+        if os.path.isdir("/sys/class/power_supply") else ""
+    mmc = []
+    for dev in sorted(glob.glob("/sys/block/mmcblk*")):
+        kind = _read(f"{dev}/device/type").strip()
+        if kind:
+            mmc.append("|".join([os.path.basename(dev), kind] + [_read(f"{dev}/device/{k}").strip()
+                                                               for k in ("manfid", "oemid", "name", "serial", "date")]))
+    raw["mmc"] = "\n".join(mmc)
     raw["dmidecode"] = _lines_ok(DMIDECODE_CMD) if shutil.which("dmidecode") else ""
     if "Memory Device" not in raw["dmidecode"] and elevate and can_elevate():
         raw["dmidecode"] = _lines_ok(["pkexec", *[shutil.which("dmidecode"), *DMIDECODE_CMD[1:]]], timeout=180)
@@ -651,6 +706,104 @@ def collect_linux(elevate=False):
             if edid:  # connector name (card1-DP-2) and the monitor's EDID block, as hex
                 raw["edid"].append([os.path.basename(card).split("-", 1)[1], edid.hex()])
     return raw
+
+
+# ---- ARM boards (Raspberry Pi and friends): no DMI, details come from the device tree and /proc/cpuinfo
+ARM_CORES = {"0xb76": "ARM1176", "0xc07": "Cortex-A7", "0xc08": "Cortex-A8", "0xc09": "Cortex-A9", "0xc0f": "Cortex-A15",
+             "0xd03": "Cortex-A53", "0xd04": "Cortex-A35", "0xd05": "Cortex-A55", "0xd07": "Cortex-A57",
+             "0xd08": "Cortex-A72", "0xd09": "Cortex-A73", "0xd0a": "Cortex-A75", "0xd0b": "Cortex-A76",
+             "0xd0c": "Neoverse-N1", "0xd0d": "Cortex-A77", "0xd41": "Cortex-A78", "0xd44": "Cortex-X1",
+             "0xd46": "Cortex-A510", "0xd47": "Cortex-A710", "0xd48": "Cortex-X2", "0xd4b": "Cortex-A78C"}
+SOC_VENDORS = {"brcm": "Broadcom", "rockchip": "Rockchip", "allwinner": "Allwinner", "amlogic": "Amlogic",
+               "qcom": "Qualcomm", "nvidia": "NVIDIA", "mediatek": "MediaTek", "fsl": "NXP", "nxp": "NXP",
+               "ti": "Texas Instruments", "starfive": "StarFive", "sophgo": "Sophgo", "samsung": "Samsung"}
+BOARD_VENDORS = {"raspberrypi": "Raspberry Pi", "radxa": "Radxa", "hardkernel": "Hardkernel", "pine64": "Pine64",
+                 "xunlong": "Orange Pi", "friendlyarm": "FriendlyElec", "khadas": "Khadas", "nvidia": "NVIDIA",
+                 "libretech": "Libre Computer", "beagle": "BeagleBoard.org", "starfive": "StarFive"}
+PI_SOCS = {0: "BCM2835", 1: "BCM2836", 2: "BCM2837", 3: "BCM2711", 4: "BCM2712"}  # from the revision code
+PI_RAM = {"BCM2835": "LPDDR2", "BCM2836": "LPDDR2", "BCM2837": "LPDDR2", "BCM2711": "LPDDR4", "BCM2712": "LPDDR4X"}
+# SD card and eMMC makers (the card's manfid); the two lists don't share numbers.
+SD_MAKERS = {0x01: "Panasonic", 0x02: "Toshiba", 0x03: "SanDisk", 0x1B: "Samsung", 0x1D: "ADATA", 0x27: "Phison",
+             0x28: "Lexar", 0x31: "Silicon Power", 0x41: "Kingston", 0x74: "Transcend", 0x76: "Patriot"}
+EMMC_MAKERS = {0x11: "Toshiba", 0x13: "Micron", 0x15: "Samsung", 0x45: "SanDisk", 0x70: "Kingston", 0x90: "SK hynix"}
+
+
+def pi_revision(code):
+    """Raspberry Pi revision code (cpuinfo 'Revision: c03130') -> (SoC, RAM in GB) for new-style codes."""
+    try:
+        rev = int(code, 16)
+    except (TypeError, ValueError):
+        return "", 0
+    if not rev & (1 << 23):
+        return "", 0  # old-style code (first Pis): no size in it
+    return PI_SOCS.get((rev >> 12) & 0xF, ""), (256 << ((rev >> 20) & 7)) / 1024
+
+
+def arm_soc(compatible):
+    """The device tree's compatible list ('raspberrypi,400', 'brcm,bcm2711') -> (maker, 'BCM2711')."""
+    lines = [x.strip() for x in (compatible or "").splitlines() if "," in x]
+    if not lines:
+        return "", ""
+    maker, _, chip = lines[-1].partition(",")  # the last entry is the chip
+    return SOC_VENDORS.get(maker, maker.capitalize()), chip.upper()
+
+
+def arm_cpu(blocks, lscpu, compatible, revision):
+    """The CPU part for an ARM board, or None if this isn't one."""
+    cores = [b for b in blocks if "processor" in b and ("CPU part" in b or "ARMv" in b.get("model name", ""))]
+    if not cores:
+        return None
+    names = [ARM_CORES.get(b.get("CPU part", "").lower(), "") for b in cores]
+    if not all(names):  # fall back to lscpu's names ('Model name: Cortex-A72')
+        names = re.findall(r"^Model name:\s*(.+)$", lscpu or "", re.M) or [b.get("model name", "") for b in cores]
+    counts = {}
+    for n in names:
+        counts[n] = counts.get(n, 0) + 1
+    summary = " + ".join(f"{c}× {n}" for n, c in counts.items() if n)
+    maker, soc = arm_soc(compatible)
+    pi_soc, _ = pi_revision(revision)
+    if pi_soc:
+        maker, soc = "Broadcom", pi_soc
+    clock = re.search(r"^CPU max MHz:\s*([\d.]+)", lscpu or "", re.M)
+    return part("CPU", soc or next(iter(counts)), maker or "ARM",
+                fields={"cores": len(cores), "threads": len(cores),
+                        "boost_clock": round(float(clock.group(1)) / 1000, 2) if clock else None},
+                other=[("Cores", summary), ("Note", "Built into the board. Skip it unless you track it separately.")],
+                source="/proc/cpuinfo")
+
+
+def mmc_parts(text, sizes):
+    """SD cards and eMMC, from pcscan.sh's 'mmc' lines (name|type|manfid|oemid|cardname|serial|date)."""
+    parts = []
+    for line in (text or "").splitlines():
+        cols = (line.split("|") + [""] * 7)[:7]
+        name, kind, manfid, _, cardname, serial, made = (c.strip() for c in cols)
+        if not name or kind not in ("SD", "MMC"):
+            continue
+        try:
+            maker_id = int(manfid, 16)
+        except ValueError:
+            maker_id = -1
+        maker = (SD_MAKERS if kind == "SD" else EMMC_MAKERS).get(maker_id, "")
+        cap = drive_size(sizes.get(name))
+        label = "SD card" if kind == "SD" else "eMMC"
+        if re.fullmatch(r"(0x)?0*", serial or "", re.I):
+            serial = ""  # no serial
+        p = part("Storage", f"{cap} {label}".strip(), maker, model=cardname, serial=serial,
+                 fields={"capacity": cap, "storage_type": label}, other=[("Made", made)], source="/sys/block")
+        p["_device"] = name
+        parts.append(p)
+    return parts
+
+
+def linux_build_type(raw, dmi, unraid):
+    """Desktop / Laptop / ... from what the scan found ('' if it can't tell)."""
+    if clean(raw.get("device_tree_model")) and not clean(dmi.get("board_name")):
+        return "Single-board computer"
+    chassis = chassis_build_type(dmi.get("chassis_type"))
+    if not chassis and re.search(r"^BAT", raw.get("power_supply") or "", re.M):
+        return "Laptop"  # no chassis type, but it has a battery
+    return chassis or ("NAS" if unraid else "")
 
 
 def parse_edid(data):
@@ -759,9 +912,16 @@ def parse_linux(raw):
                 "maker": vendor(dmi.get("sys_vendor")),
                 "model": clean(dmi.get("product_name")), "serial": clean_serial(dmi.get("product_serial"))}
 
+    blocks = [dict((k.strip(), v.strip()) for k, _, v in (line.partition(":") for line in block.splitlines()) if _)
+              for block in raw.get("cpuinfo", "").split("\n\n")]
+    board_info = {k: v for b in blocks for k, v in b.items() if k in ("Revision", "Serial", "Model", "Hardware")}
+    dt_model = clean(raw.get("device_tree_model")) or board_info.get("Model", "")
+    sbc = bool(dt_model) and not clean(dmi.get("board_name"))
+    arm = arm_cpu(blocks, raw.get("lscpu"), raw.get("device_tree_compatible"), board_info.get("Revision"))
+    if arm:
+        parts.append(arm)
     cpus = {}
-    for block in raw.get("cpuinfo", "").split("\n\n"):
-        info = dict((k.strip(), v.strip()) for k, _, v in (line.partition(":") for line in block.splitlines()) if _)
+    for info in blocks if not arm else []:
         if "model name" in info:
             cpus.setdefault(info.get("physical id", "0"), []).append(info)
     for threads in cpus.values():
@@ -780,6 +940,22 @@ def parse_linux(raw):
         elif "System Information" in block and not computer["serial"]:
             computer["serial"] = clean_serial(serial.group(1))
 
+    if sbc:  # 'Raspberry Pi 400 Rev 1.0' + 'raspberrypi,400'
+        compat = [x for x in (raw.get("device_tree_compatible") or "").splitlines() if "," in x]
+        prefix = compat[0].split(",")[0] if compat else ""
+        maker = BOARD_VENDORS.get(prefix) or ("Raspberry Pi" if dt_model.startswith("Raspberry Pi") else
+                                              prefix.capitalize() or dt_model.split(" ")[0])
+        rev = re.search(r"\s+Rev\s+(\S+)$", dt_model)
+        board = dt_model[:rev.start()] if rev else dt_model
+        serial = board_info.get("Serial", "") or clean(raw.get("device_tree_serial"))
+        _, soc = arm_soc(raw.get("device_tree_compatible"))
+        soc = pi_revision(board_info.get("Revision"))[0] or soc
+        computer.update(maker=maker, model=dt_model, serial=clean_serial(serial.lstrip("0")) if serial else "")
+        parts.append(part("Motherboard", board, maker, serial=computer["serial"], fields={"chipset": soc},
+                          other=[("Revision", rev.group(1) if rev else ""),
+                                 ("Revision code", board_info.get("Revision", "")),
+                                 ("Note", "The board itself: for a single-board computer, this is the computer.")],
+                          source="device tree"))
     if clean(dmi.get("board_name")):
         board_name, board_code = split_board_code(dmi["board_name"])
         parts.append(part("Motherboard", board_name, dmi.get("board_vendor"), model=board_code,
@@ -802,8 +978,19 @@ def parse_linux(raw):
                             fields={"capacity": cap, "ram_type": ram_type if ram_type in SMBIOS_MEMORY.values() else "",
                                     "ram_speed": speed, "ram_module": {"DIMM": "DIMM", "SODIMM": "SODIMM"}.get(info.get("Form Factor"), "")},
                             other=[("Slot", clean(info.get("Locator")))], source="dmidecode"))
+    pi_soc, pi_gb = pi_revision(board_info.get("Revision"))
     if modules:
         parts += group_ram(modules)
+    elif sbc:  # soldered to the board: no sticks to read, root or not
+        total = re.search(r"MemTotal:\s+(\d+)\s*kB", raw.get("meminfo", ""))
+        gib = pi_gb or (int(total.group(1)) * 1024 / 2 ** 30 if total else 0)
+        if gib:
+            nice = next((s for s in (0.25, 0.5, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64) if s >= gib * 0.97), round(gib))
+            cap = f"{nice:g} GB" if nice >= 1 else f"{int(nice * 1024)} MB"
+            parts.append(part("RAM", f"{cap} {PI_RAM.get(pi_soc, '')}".strip(), fields={
+                "capacity": cap, "ram_type": PI_RAM.get(pi_soc, ""), "ram_module": "Soldered"},
+                other=[("Note", "Soldered to the board. Skip it unless you track it separately.")],
+                source="revision code" if pi_gb else "/proc/meminfo"))
     else:
         total = re.search(r"MemTotal:\s+(\d+)\s*kB", raw.get("meminfo", ""))
         if total:
@@ -859,8 +1046,13 @@ def parse_linux(raw):
         devices = []
     slots = unraid_slots(raw.get("disks_ini"))
     boot = disk_of_partition(raw.get("boot", "").strip().splitlines()[0]) if raw.get("boot", "").strip() else ""
+    cards = mmc_parts(raw.get("mmc"), {d.get("name"): d.get("size") for d in devices})
+    for card in cards:
+        if card.pop("_device") == boot:
+            card["other"].insert(0, ["Note", "Boot drive"])
+    parts += cards
     for d in devices:
-        if d.get("type") != "disk" or re.match(r"(loop|ram|zram|sr|fd|nbd|md|dm-)", d.get("name", "")):
+        if d.get("type") != "disk" or re.match(r"(loop|ram|zram|sr|fd|nbd|md|dm-|mmcblk)", d.get("name", "")):
             continue
         model = clean(d.get("model")) or clean(d.get("vendor"))
         tran = (d.get("tran") or "").lower()
@@ -882,6 +1074,7 @@ def parse_linux(raw):
         parts.append(drive)
 
     parts += parse_server_cards(raw.get("lspci"))
+    computer["type"] = linux_build_type(raw, dmi, unraid)
 
     for connector, hexdata in raw.get("edid") or []:
         try:
@@ -899,7 +1092,7 @@ RAW_MAGIC = "#PCSCAN-RAW"
 
 
 def parse_raw_bundle(text):
-    """Split scan_unraid.sh output into the raw dict parse_linux takes."""
+    """Split pcscan.sh output into the raw dict parse_linux takes."""
     if not text.lstrip().startswith(RAW_MAGIC):
         raise ValueError("This isn't output from the PC Parts Inventory scan script.")
     raw = {"dmi": {}}
@@ -908,6 +1101,11 @@ def parse_raw_bundle(text):
         name, body = name.strip(), body.rstrip("\n")
         if name.startswith("dmi."):
             raw["dmi"][name[4:]] = body.strip()
+        elif name == "edid":  # 'HDMI-A-1 00ffffff…' per monitor
+            raw["edid"] = [line.split(None, 1) for line in body.splitlines() if len(line.split(None, 1)) == 2]
+        elif name == "amd_vram":  # '0000:03:00.0 17163091968' per card
+            raw["amd_vram"] = {a: int(b) for a, b in (line.split() for line in body.splitlines()
+                                                         if len(line.split()) == 2 and line.split()[1].isdigit())}
         else:
             raw[name] = body
     return raw
@@ -920,6 +1118,9 @@ def scan_from_raw(text, received_at=""):
     if not parts:
         raise ValueError("The scan didn't find any hardware.")
     computer["hostname"] = raw.get("hostname", "").strip().splitlines()[0] if raw.get("hostname", "").strip() else ""
+    chosen = build_type(raw.get("build_type"))  # set in the script: wins over what was detected
+    computer["type"] = chosen or computer.get("type", "")
+    computer["build_name"] = clean(raw.get("build_name"))
     return {"format": SCAN_FORMAT, "version": SCAN_VERSION,
             "scanned_at": received_at or datetime.now().isoformat(timespec="seconds"),
             "computer": computer, "parts": parts, "warnings": warnings}
