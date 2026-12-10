@@ -103,25 +103,40 @@ jobs:
           path: dist/PC-Parts-Inventory-Linux-*.tar.gz
 
   release:
-    needs: [windows, macos, linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Attaches every app that built, even if another didn't (macOS runners are sometimes unavailable for a
+    # while). To add a missing one later: open this run in Actions -> "Re-run failed jobs". Its build reruns,
+    # then this job again, which adds the new file to the release (files already there are replaced).
+    needs: [test, windows, macos, linux]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v7
+        continue-on-error: true   # nothing built at all: the next step says so
         with:
           path: dist
           merge-multiple: true
-      - run: ls -la dist
       - env:
           GH_TOKEN: ${{ github.token }}
         # Works whether the tag was pushed with git or created on GitHub's "Draft a new release" page.
         run: |
-          files="dist/PC-Parts-Inventory.exe dist/PC-Parts-Inventory-macOS.zip dist/PC-Parts-Inventory-Linux-x86_64.tar.gz dist/PC-Parts-Inventory-Linux-arm64.tar.gz"
+          files=""; missing=""
+          for f in PC-Parts-Inventory.exe PC-Parts-Inventory-macOS.zip \
+                   PC-Parts-Inventory-Linux-x86_64.tar.gz PC-Parts-Inventory-Linux-arm64.tar.gz; do
+            if [ -f "dist/$f" ]; then files="$files dist/$f"; else missing="$missing $f"; fi
+          done
+          if [ -z "$files" ]; then
+            echo "::error::No app built, so there's nothing to attach to the release."
+            exit 1
+          fi
+          ls -la $files
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" $files --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$GITHUB_REF_NAME" $files --repo "$GITHUB_REPOSITORY" \
               --title "PC Parts Inventory $GITHUB_REF_NAME" --generate-notes
+          fi
+          if [ -n "$missing" ]; then
+            echo "::warning::Not attached yet (its build didn't finish):$missing. Re-run failed jobs to add it."
           fi
