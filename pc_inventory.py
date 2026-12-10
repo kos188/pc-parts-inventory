@@ -16,6 +16,7 @@ import sys
 import threading
 import tkinter as tk
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import date, datetime, timezone
@@ -27,7 +28,7 @@ import pc_scan
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
 
-APP_VERSION = "1.3.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
+APP_VERSION = "1.3.1"  # bump this, then push a matching tag (v1.1.0) to publish a release
 UPDATE_REPO = "kos188/pc-parts-inventory"
 
 
@@ -929,6 +930,14 @@ def _ssl_context():
         return ssl.create_default_context()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Hand redirects back to SyncClient.request, which follows them for every method (urllib only
+    follows GET/HEAD/POST, so a PUT to a server behind an http→https proxy failed with "Server error 301")."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def _ts(text):
     """Parse a timestamp for comparing edits; old local-time values are taken as this computer's time."""
     try:
@@ -936,6 +945,10 @@ def _ts(text):
     except ValueError:
         return datetime.min.replace(tzinfo=timezone.utc)
     return t if t.tzinfo else t.astimezone()
+
+
+class _Redirected(Exception):
+    pass
 
 
 class SyncClient:
@@ -953,19 +966,49 @@ class SyncClient:
             self.url = "http://" + self.url
         self.token, self.timeout, self.db_path = token.strip(), timeout, db_path
         self.stats = {"sent": 0, "received": 0, "deleted": 0, "fields": None}
+        self.moved_to = None  # the server's new address, if it redirected us
+        self._opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=_ssl_context()))
+
+    def _follow(self, error, path):
+        """A redirect (e.g. a reverse proxy sending http:// to https://): switch to the new address if it's
+        the same server name and the same API path. Returns True to retry the request there."""
+        from urllib.parse import urlsplit
+        target = error.headers.get("Location", "") if error.headers else ""
+        old, new = urlsplit(self.url + path), urlsplit(urllib.parse.urljoin(self.url + path, target))
+        if not target or not new.path.endswith(path.split("?")[0]) or new.scheme not in ("http", "https"):
+            return False
+        if new.hostname != old.hostname or (old.scheme == "https" and new.scheme == "http"):
+            raise SyncError(f"The sync server sent the app to a different address ({new.scheme}://{new.netloc}). "
+                            "If that's right, enter it in File → Sync Settings.", error.code)
+        base = new.path[: len(new.path) - len(path.split("?")[0])]
+        self.url = self.moved_to = f"{new.scheme}://{new.netloc}{base}".rstrip("/")
+        return True
 
     def request(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(self.url + path, data=data, method=method)
-        req.add_header("Accept", "application/json")
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
-        if self.token:
-            req.add_header("Authorization", f"Bearer {self.token}")
+        for _ in range(4):  # the request, plus a few redirects
+            req = urllib.request.Request(self.url + path, data=data, method=method)
+            req.add_header("Accept", "application/json")
+            if data is not None:
+                req.add_header("Content-Type", "application/json")
+            if self.token:
+                req.add_header("Authorization", f"Bearer {self.token}")
+            try:
+                return self._send(req, method, path)
+            except _Redirected:
+                continue
+        raise SyncError(f"The sync server at {self.url} keeps redirecting. Check the address in Sync Settings.")
+
+    def _send(self, req, method, path):
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout, context=_ssl_context()) as resp:
+            with self._opener.open(req, timeout=self.timeout) as resp:
                 return resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                if self._follow(e, path):
+                    raise _Redirected() from e
+                raise SyncError(f"The sync server redirected {method} {path} somewhere unexpected "
+                                f"({e.headers.get('Location', '?')}). Check the address in Sync Settings.", e.code) from e
             if e.code == 401:
                 raise SyncError("The server rejected the sync token.") from e
             if e.code == 409:
@@ -989,6 +1032,8 @@ class SyncClient:
         db = Inventory(self.db_path)
         try:
             self._sync(db)
+            if self.moved_to:  # remember the new address, so the next sync goes straight there
+                db.set_setting("sync_url", self.moved_to)
         finally:
             db.conn.close()
         return self.stats
@@ -2196,11 +2241,16 @@ class SyncSettingsDialog(Dialog):
     def test(self):
         self.msg.config(text="Connecting…", foreground=C("muted"))
         self.update_idletasks()
+        client = SyncClient(self.app.db.path, self.url.get(), self.token.get(), timeout=6)
         try:
-            n = SyncClient(self.app.db.path, self.url.get(), self.token.get(), timeout=6).check()
+            n = client.check()
         except SyncError as e:
             return self.msg.config(text=f"✗ {e}", foreground=C("error"))
-        self.msg.config(text=f"✓ Connected. The server has {n} build(s).", foreground=C("ok"))
+        moved = ""
+        if client.moved_to:
+            self.url.set(client.moved_to)
+            moved = f" The server has moved to {client.moved_to}, so the address was updated. Click Save to keep it."
+        self.msg.config(text=f"✓ Connected. The server has {n} build(s).{moved}", foreground=C("ok"))
 
     def on_save(self):
         url = self.url.get().strip()
