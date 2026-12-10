@@ -51,7 +51,7 @@ Model\t\t: Raspberry Pi 400 Rev 1.0
 """
 
 PI400 = bundle(
-    hostname="pi400-desk", build_type="", build_name="",
+    hostname="raspberrypi", build_type="", build_name="",
     os_release='PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"',
     cpuinfo=PI_CPUINFO,
     lscpu="Architecture: aarch64\nVendor ID: ARM\nModel name: Cortex-A72\nCPU max MHz: 1800.0000\n",
@@ -88,7 +88,7 @@ class RaspberryPi(unittest.TestCase):
     def test_computer(self):
         c = self.scan["computer"]
         self.assertEqual((c["maker"], c["model"], c["type"], c["hostname"]),
-                         ("Raspberry Pi", "Raspberry Pi 400 Rev 1.0", "Single-board computer", "pi400-desk"))
+                         ("Raspberry Pi", "Raspberry Pi 400 Rev 1.0", "Single-board computer", "raspberrypi"))
         self.assertEqual(c["serial"], "100000002d1a3c4e")
         self.assertEqual(self.scan["warnings"], [])  # no "run as root": there are no RAM sticks to read
 
@@ -124,8 +124,8 @@ class RaspberryPi(unittest.TestCase):
 
     def test_script_settings_win(self):
         scan = pc_scan.scan_from_raw(PI400.replace("build_type\n", "build_type\nserver")
-                                     .replace("build_name\n", "build_name\nPi 400 (desk)"))
-        self.assertEqual((scan["computer"]["type"], scan["computer"]["build_name"]), ("Server", "Pi 400 (desk)"))
+                                     .replace("build_name\n", "build_name\nLiving room Pi"))
+        self.assertEqual((scan["computer"]["type"], scan["computer"]["build_name"]), ("Server", "Living room Pi"))
 
     def test_review_and_core_parts(self):
         rows = []
@@ -237,7 +237,7 @@ class Database(unittest.TestCase):
         self.assertEqual(self.db.build_by_uid("new-uid")["kind"], "Single-board computer")
 
     def test_scan_creates_typed_build(self):
-        build_id, _ = self.db.add_scanned([], "pi400-desk", kind="Single-board computer")
+        build_id, _ = self.db.add_scanned([], "raspberrypi", kind="Single-board computer")
         self.assertEqual(self.db.get_build(build_id)["kind"], "Single-board computer")
 
     def test_core_parts_by_type(self):
@@ -284,7 +284,7 @@ class Script(unittest.TestCase):
         self.assertEqual(self.client.fetch_scan(scans[0]["id"])["computer"]["type"], "Single-board computer")
 
     def test_over_ssh_style_stdin_with_options(self):
-        """ssh pi@pi400 'bash -s -- --url … --token … --type … --name …' < pcscan.sh"""
+        """ssh user@host 'bash -s -- --url … --token … --type … --name …' < pcscan.sh"""
         out = self.run_script(["-s", "--", "--url", self.url.replace("http://", ""), "--token", TOKEN,
                                "--type", "mini-pc", "--name", "Living room box"], stdin=SCRIPT.read_text())
         self.assertEqual(out.returncode, 0, out.stderr)

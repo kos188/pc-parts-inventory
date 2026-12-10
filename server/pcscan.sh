@@ -9,15 +9,15 @@
 # Use it:
 #   1. Fill in the settings below (the app's "Save Script..." fills in the server and token for you).
 #   2. Copy it to the machine and run it:          bash pcscan.sh
-#      or run it there straight from your PC:     ssh pi@pi400 'bash -s' < pcscan.sh
+#      or run it there straight from your PC:     ssh user@host 'bash -s' < pcscan.sh
 #   On a PC or server, run it as root (sudo bash pcscan.sh) so each RAM stick and the serial numbers can be read.
 #
 # Settings can also be given as options, which win over the ones below:
-#   bash pcscan.sh --url http://192.168.1.20:8765 --token TOKEN --type sbc --name "Pi 400 (desk)"
+#   bash pcscan.sh --url http://192.168.1.20:8765 --token TOKEN --type sbc --name "Living room Pi"
 #   bash pcscan.sh --print > scan.txt       (print the scan instead of sending it)
 
 # ---------------------------------------------------------------- settings
-SYNC_URL=""      # your sync server: http://IP-or-name:port, e.g. http://192.168.1.20:8765 or http://tower:8765
+SYNC_URL=""      # your sync server: http://IP-or-name:port, e.g. http://192.168.1.20:8765 or http://myserver:8765
 SYNC_TOKEN=""    # the sync token (in the app: File -> Sync Settings)
 BUILD_TYPE=""    # what kind of machine this is: desktop, laptop, mini-pc, server, nas, sbc (single-board
                  # computer, like a Raspberry Pi) or other. Leave it empty to detect it.

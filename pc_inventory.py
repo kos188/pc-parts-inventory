@@ -40,7 +40,7 @@ if IS_LINUX and getattr(sys, "frozen", False):
     else:
         os.environ.pop("LD_LIBRARY_PATH", None)
 
-APP_VERSION = "1.5.1"  # bump this, then push a matching tag (v1.1.0) to publish a release
+APP_VERSION = "1.6.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
 UPDATE_REPO = "kos188/pc-parts-inventory"
 
 
@@ -1088,10 +1088,11 @@ class SyncClient:
         data = self.request("GET", f"/api/scans/{urllib.parse.quote(scan_id)}")[1]
         return pc_scan.scan_from_raw(data.get("text", ""), data.get("received_at", ""))
 
-    def scan_command(self):
-        """The one line to paste into the server's terminal."""
-        auth = f"-H {shlex.quote('Authorization: Bearer ' + self.token)} " if self.token else ""
-        env = f"PCSYNC_URL={shlex.quote(self.url)}" + (f" PCSYNC_TOKEN={shlex.quote(self.token)}" if self.token else "")
+    def scan_command(self, token=None):
+        """The one line to paste into the other computer's terminal. token=None: the sync token."""
+        token = self.token if token is None else token
+        auth = f"-H {shlex.quote('Authorization: Bearer ' + token)} " if token else ""
+        env = f"PCSYNC_URL={shlex.quote(self.url)}" + (f" PCSYNC_TOKEN={shlex.quote(token)}" if token else "")
         return f"curl -fsSL {auth}{shlex.quote(self.url + '/api/scan-script')} | {env} bash"
 
     def check(self):
@@ -2427,7 +2428,7 @@ class SyncSettingsDialog(Dialog):
         self.url = tk.StringVar(value=db.setting("sync_url"))
         url_entry = ttk.Entry(body, textvariable=self.url, width=44)
         url_entry.grid(row=1, column=1, sticky="ew", pady=3)
-        ttk.Label(body, text="e.g. http://192.168.1.20:8765 or http://tower:8765",
+        ttk.Label(body, text="e.g. http://192.168.1.20:8765 or http://myserver:8765",
                   foreground=C("muted")).grid(row=2, column=1, sticky="w")
         ttk.Label(body, text="Sync token").grid(row=3, column=0, sticky="w", pady=3)
         self.token = tk.StringVar(value=db.setting("sync_token"))
@@ -3083,25 +3084,36 @@ class RemoteScanDialog(Dialog):
         ttk.Label(body, foreground=C("muted"), text="A Raspberry Pi, an Unraid server or any Linux machine, "
                   "at its own terminal or over SSH.").pack(anchor="w")
         url, token = self.db.setting("sync_url"), self.db.setting("sync_token")
+        self.token = tk.StringVar(value=token)
+        self.show_token = tk.BooleanVar(value=False)
         if url:
             self.client = SyncClient(self.db.path, url, token)
             ttk.Label(body, justify="left", wraplength=680, text=(
-                "Paste this into the machine's terminal or an SSH session (on Unraid, the >_ icon at the top "
-                "right of its web page). It reads the hardware, changes nothing, and sends the scan to your "
-                "sync server. Keep this window open: the scan opens here for review as soon as it arrives."
+                "Paste this into the machine's terminal or an SSH session. It reads the hardware, changes "
+                "nothing, and sends the scan to your sync server. Keep this window open: the scan opens here for "
+                "review as soon as it arrives."
             )).pack(anchor="w", pady=(8, 6))
+            token_row = ttk.Frame(body)
+            token_row.pack(fill="x", pady=(0, 6))
+            ttk.Label(token_row, text="Your sync token:").pack(side="left")
+            self.token_entry = ttk.Entry(token_row, textvariable=self.token, show="•", width=40)
+            self.token_entry.pack(side="left", padx=(6, 6))
+            ttk.Checkbutton(token_row, text="Show", variable=self.show_token,
+                            command=self.update_command).pack(side="left")
+            ttk.Label(token_row, foreground=C("muted"),
+                      text="(from Sync Settings; paste another here)").pack(side="left", padx=(8, 0))
             row = ttk.Frame(body)
             row.pack(fill="x")
-            cmd = make_text(row, height=3, width=72, wrap="word")
-            cmd.insert("1.0", self.client.scan_command())
-            cmd.config(state="disabled")
-            cmd.pack(side="left", fill="x", expand=True)
+            self.cmd = make_text(row, height=3, width=72, wrap="word")
+            self.cmd.pack(side="left", fill="x", expand=True)
             ttk.Button(row, text="Copy", command=self.copy).pack(side="left", padx=(6, 0), anchor="n")
+            self.token.trace_add("write", lambda *a: self.update_command())
+            self.update_command()
             ttk.Label(body, justify="left", wraplength=680, foreground=C("muted"), text=(
-                "Several machines, or no curl on them? “Save Script…” saves pcscan.sh with your server and token "
-                "filled in. Set the build type and name at its top, copy it over and run  bash pcscan.sh,  or "
-                "from this computer:  ssh pi@pi400 'bash -s' < pcscan.sh.  Use sudo on PCs and servers so RAM "
-                "sticks and serial numbers can be read."
+                "Several machines, or no curl on them? “Save Script…” saves pcscan.sh with your server and the "
+                "token above filled in. Set the build type and name at its top, copy it over and run  "
+                "bash pcscan.sh,  or from this computer:  ssh user@host 'bash -s' < pcscan.sh.  Use sudo on PCs "
+                "and servers so RAM sticks and serial numbers can be read."
             )).pack(anchor="w", pady=(6, 0))
             self.status = ttk.Label(body, text="Connecting to the sync server…", foreground=C("muted"))
             self.status.pack(anchor="w", pady=(6, 8))
@@ -3118,10 +3130,9 @@ class RemoteScanDialog(Dialog):
         else:
             ttk.Label(body, justify="left", wraplength=680, text=(
                 "Set up the sync server (File → Sync Settings…) and scans come back here by themselves. Without it:\n\n"
-                "1. Click “Save Script…” and copy pcscan.sh to the machine (with scp, a USB stick, or on Unraid the "
-                "flash drive: the “flash” share, \\\\tower\\flash).\n"
-                "2. There, run:   bash pcscan.sh --print > scan.txt     (on Unraid: "
-                "bash /boot/pcscan.sh --print > /boot/scan.txt)\n"
+                "1. Click “Save Script…” and copy pcscan.sh to the machine (with scp, a USB stick or a network "
+                "share).\n"
+                "2. There, run:   bash pcscan.sh --print > scan.txt\n"
                 "3. Bring scan.txt back and click “Open Scan File…”."
             )).pack(anchor="w", pady=(8, 8))
         buttons = ttk.Frame(body)
@@ -3222,11 +3233,29 @@ class RemoteScanDialog(Dialog):
         self.status.config(text="Waiting for a scan… (run the command above on the other computer)",
                            foreground=C("muted"))
 
+    # ---- the command, with the token hidden unless "Show" is ticked
+    def command(self):
+        return self.client.scan_command(self.token.get().strip())
+
+    def update_command(self):
+        token, text = self.token.get().strip(), self.command()
+        self.token_entry.config(show="" if self.show_token.get() else "•")
+        if token and not self.show_token.get():
+            text = text.replace(token, "•" * 8)
+        self.cmd.config(state="normal")
+        self.cmd.delete("1.0", "end")
+        self.cmd.insert("1.0", text)
+        self.cmd.config(state="disabled")
+
     # ---- buttons
     def copy(self):
         self.clipboard_clear()
-        self.clipboard_append(self.client.scan_command())
-        self.status.config(text="Copied. Paste it into the other computer's terminal.", foreground="")
+        self.clipboard_append(self.command())
+        if self.token.get().strip():
+            self.status.config(text="Copied. Paste it into the other computer's terminal.", foreground="")
+        else:
+            self.status.config(text="Copied, without a token: it only works if your sync server has none.",
+                               foreground=C("warn"))
 
     def open_selected(self):
         sel = self.tree.selection()
@@ -3239,7 +3268,7 @@ class RemoteScanDialog(Dialog):
                                             filetypes=[("Shell script", "*.sh"), ("All files", "*.*")])
         if not path:
             return
-        url, token = (self.client.url, self.client.token) if self.client else ("", "")
+        url, token = (self.client.url, self.token.get().strip()) if self.client else ("", "")
         try:
             with open(path, "w", encoding="utf-8", newline="\n") as f:  # bash chokes on Windows line endings
                 f.write(scan_script(url, token))
@@ -3328,7 +3357,7 @@ class BuildWindow(tk.Toplevel):
         ttk.Button(bar, text="Edit Part…", command=self.edit_part).pack(side="left")
         ttk.Button(bar, text="Delete Build", command=self.delete_build).pack(side="right")
         ttk.Button(bar, text="Save Build File…", command=self.export).pack(side="right", padx=4)
-        ttk.Button(bar, text="Rename / Notes…", command=self.edit_info).pack(side="right")
+        ttk.Button(bar, text="Edit Build…", command=self.edit_info).pack(side="right")
 
         self.view = BuildListView(self, app.db)
         self.view.pack(fill="both", expand=True)
@@ -3369,27 +3398,121 @@ class BuildWindow(tk.Toplevel):
             self.app.edit_part(sel[0], parent=self)
 
     def edit_info(self):
-        b = dict(self.db.get_build(self.build_id))
-        info = BuildInfoDialog(self, "Edit Build", b).result
-        if info:
-            try:
-                self.db.update_build(self.build_id, info["name"], info["description"], info["notes"], info["kind"])
-            except sqlite3.IntegrityError:
-                return messagebox.showerror("Name taken", "Another build already has that name.", parent=self)
-            self.app.data_changed()
+        self.app.edit_build(self.build_id, parent=self)
 
     def export(self):
         self.app.export_build(self.build_id, parent=self)
 
     def delete_build(self):
-        if messagebox.askyesno("Delete build",
-                               f"Delete the build “{self.name}”?\n\nIts parts stay in your inventory, "
-                               "just marked as not in a build.", parent=self):
-            self.db.delete_build(self.build_id)
-            self.app.data_changed()
+        self.app.delete_build(self.build_id, parent=self)
 
     def close(self):
         self.app.build_windows.pop(self.build_id, None)
+        self.destroy()
+
+
+BUILDS_COLUMNS = [
+    ("name", "Build", 220, "w"),
+    ("kind", "Type", 150, "w"),
+    ("parts", "Parts", 60, "e"),
+    ("total", "Total Spent", 100, "e"),
+    ("description", "Description", 280, "w"),
+]
+
+
+class BuildsWindow(tk.Toplevel):
+    """Every build in one list, to open, edit or delete without going into each build's page."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app, self.db = app, app.db
+        self.title("Builds")
+        self.geometry("860x420")
+        style_titlebar(self)
+        bar = ttk.Frame(self, padding=(12, 8, 12, 0))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="+ New Build…", command=self.app.new_build).pack(side="left")
+        self.needs_selection = []
+        for text, cmd in (("Open", self.open), ("Edit…", self.edit), ("Save Build File…", self.export),
+                          ("Delete…", self.delete)):
+            b = ttk.Button(bar, text=text, command=cmd)
+            b.pack(side="left", padx=(6 if text == "Open" else 4, 0))
+            self.needs_selection.append(b)
+        ttk.Button(bar, text="Close", command=self.close).pack(side="right")
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        frame, self.tree = make_tree(body, BUILDS_COLUMNS, layout=(self.db, "columns_builds"))
+        self.tree.config(selectmode="browse")
+        frame.pack(fill="both", expand=True)
+        self.hint = ttk.Label(body, foreground=C("muted"))
+        self.hint.pack(anchor="w", pady=(6, 0))
+        self.tree.bind("<Double-1>", lambda e: self.open() if self.tree.identify_row(e.y) else None)
+        self.tree.bind("<Return>", lambda e: self.open())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_buttons())
+        for seq in (["<Button-2>", "<Control-Button-1>"] if IS_MAC else ["<Button-3>"]):
+            self.tree.bind(seq, self.popup)
+        bind_delete_key(self, self.delete)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        bind_shortcut(self, "w", self.close)
+        self.reload()
+
+    def reload(self):
+        selected = self.selected()
+        self.tree.delete(*self.tree.get_children())
+        builds = self.db.builds()
+        for b in builds:
+            self.tree.insert("", "end", iid=str(b["id"]), values=(
+                b["name"], build_kind(b["kind"]), b["part_count"], money(b["total"]), b["description"]))
+        if selected is not None and self.tree.exists(str(selected)):
+            self.tree.selection_set(str(selected))
+        elif builds:
+            self.tree.selection_set(str(builds[0]["id"]))
+        self.hint.config(text="Double-click a build to open its page. Deleting a build keeps its parts: they "
+                              "stay in your inventory, just not in a build." if builds else
+                              "No builds yet. Click “+ New Build…” to make one.")
+        if not self.tree.saved_layout:
+            fit_all_columns(self.tree)
+        self.update_buttons()
+
+    def selected(self):
+        sel = self.tree.selection()
+        return int(sel[0]) if sel else None
+
+    def update_buttons(self):
+        for b in self.needs_selection:
+            b.config(state="normal" if self.selected() is not None else "disabled")
+
+    def open(self):
+        if self.selected() is not None:
+            self.app.open_build(self.selected())
+
+    def edit(self):
+        if self.selected() is not None:
+            self.app.edit_build(self.selected(), parent=self)
+
+    def export(self):
+        if self.selected() is not None:
+            self.app.export_build(self.selected(), parent=self)
+
+    def delete(self):
+        if self.selected() is not None:
+            self.app.delete_build(self.selected(), parent=self)
+
+    def popup(self, event):
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        self.tree.selection_set(row)
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Open Build Page", command=self.open)
+        menu.add_command(label="Edit…", command=self.edit)
+        menu.add_command(label="Save Build File…", command=self.export)
+        menu.add_separator()
+        menu.add_command(label="Delete…", command=self.delete)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def close(self):
+        self.app.builds_window = None
         self.destroy()
 
 
@@ -3441,6 +3564,7 @@ class App(tk.Tk):
         self.sort_col, self.sort_desc = None, False
         self.rows = []
         self.build_windows = {}
+        self.builds_window = None
         self._suggestions = None
         self.sync_results = queue.Queue()
         self.sync_thread = None
@@ -3479,6 +3603,7 @@ class App(tk.Tk):
 
         bind_shortcut(self, "n", self.add_part)
         bind_shortcut(self, "b", self.new_build)
+        bind_shortcut(self, "B", self.manage_builds)  # with Shift
         bind_shortcut(self, "o", self.open_build_file)
         bind_shortcut(self, "f", lambda: self.search_entry.focus_set())
         self._search_job = None
@@ -3555,7 +3680,10 @@ class App(tk.Tk):
         mod = "Cmd" if IS_MAC else "Ctrl"
         m = self.builds_menu
         m.delete(0, "end")
+        for sub in m.winfo_children():  # the Edit / Delete submenus from last time
+            sub.destroy()
         m.add_command(label="New Build…", accelerator=f"{mod}+B", command=self.new_build)
+        m.add_command(label="Manage Builds…", accelerator=f"{mod}+Shift+B", command=self.manage_builds)
         m.add_command(label="Open Build File…", accelerator=f"{mod}+O", command=self.open_build_file)
         m.add_separator()
         builds = self.db.builds()
@@ -3564,6 +3692,13 @@ class App(tk.Tk):
         for b in builds:
             m.add_command(label=f"{b['name']}   ({b['part_count']} parts, {money(b['total'])})",
                           command=lambda i=b["id"]: self.open_build(i))
+        if builds:
+            m.add_separator()
+            for label, func in (("Edit Build", self.edit_build), ("Delete Build", self.delete_build)):
+                sub = tk.Menu(m, tearoff=0)
+                for b in builds:
+                    sub.add_command(label=b["name"] + "…", command=lambda i=b["id"], f=func: f(i))
+                m.add_cascade(label=label, menu=sub)
 
     def _fill_view_menu(self):
         m = self.view_menu
@@ -3657,7 +3792,8 @@ class App(tk.Tk):
             accent = "TButton"
         for text, cmd, st in [("Delete", self.delete_parts, "TButton"), ("Edit", self.edit_part, "TButton"),
                               ("Scan This PC", self.scan_this_pc, "TButton"),
-                              ("+ Add Part", self.add_part, accent), ("+ New Build", self.new_build, accent)]:
+                              ("+ Add Part", self.add_part, accent), ("+ New Build", self.new_build, accent),
+                              ("Builds…", self.manage_builds, "TButton")]:
             ttk.Button(actions, text=text, command=cmd, style=st).pack(side="right", padx=2)
 
     def _build_table(self):
@@ -3696,6 +3832,8 @@ class App(tk.Tk):
         self.refresh(select_id)
         for w in list(self.build_windows.values()):
             w.reload()
+        if self.builds_window is not None:
+            self.builds_window.reload()
 
     def search_suggestions(self, text):
         """Everything worth searching for: names, brands, models, builds, locations, field values…"""
@@ -3838,7 +3976,7 @@ class App(tk.Tk):
             self.detail.insert("end", "Select a part to see its details.\n\n"
                                       "Tips:\n• Right-click parts to add them to a build\n"
                                       "• View menu: see spare parts or parts in a build\n"
-                                      "• Builds menu: open a build's page\n"
+                                      "• Builds menu: open, edit or delete a build\n"
                                       "• Double-click a row to edit\n• Click a column header to sort")
         self.detail.config(state="disabled")
 
@@ -3943,6 +4081,47 @@ class App(tk.Tk):
         self.build_var.set(info["name"])  # show the new build in the main window
         self.data_changed()
         return build_id
+
+    def manage_builds(self):
+        if self.builds_window is None:
+            self.builds_window = BuildsWindow(self)
+        self.builds_window.deiconify()
+        self.builds_window.lift()
+        self.builds_window.focus_force()
+
+    def edit_build(self, build_id, parent=None):
+        """Name, type, description and notes of a build. True if it changed."""
+        parent = parent or self
+        b = self.db.get_build(build_id)
+        if b is None:
+            return False
+        info = BuildInfoDialog(parent, "Edit Build", dict(b)).result
+        if not info:
+            return False
+        try:
+            self.db.update_build(build_id, info["name"], info["description"], info["notes"], info["kind"])
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Name taken", f"You already have a build called “{info['name']}”.", parent=parent)
+            return False
+        if self.build_var.get() == b["name"]:
+            self.build_var.set(info["name"])  # the main window keeps showing it under its new name
+        self.data_changed()
+        return True
+
+    def delete_build(self, build_id, parent=None):
+        """Deletes a build after asking; its parts stay in the inventory. True if deleted."""
+        b = self.db.get_build(build_id)
+        if b is None:
+            return False
+        count = len(self.db.build_parts(build_id))
+        parts = (f"Its {count} part(s) stay in your inventory, just marked as not in a build." if count else
+                 "It has no parts.")
+        if not messagebox.askyesno("Delete build", f"Delete the build “{b['name']}”?\n\n{parts}",
+                                   icon="warning", parent=parent or self):
+            return False
+        self.db.delete_build(build_id)
+        self.data_changed()
+        return True
 
     def open_build(self, build_id):
         w = self.build_windows.get(build_id)
@@ -4232,7 +4411,7 @@ class App(tk.Tk):
             "server or any Linux machine, over SSH or at its terminal; its hardware comes back here for the same "
             "review.\n"
             "• Each build has a type (desktop, laptop, mini PC, server, NAS, single-board computer), which sets "
-            "the core parts it's checked for. Change it with Rename / Notes… on the build's page.\n"
+            "the core parts it's checked for. Change it with Edit Build… (Builds menu or the build's page).\n"
             "• “Add from Listing” reads a part from a store page you've copied (Ctrl+A, Ctrl+C) and pasted in.\n\n"
             "Finding parts\n"
             "• The button next to the search box picks which fields search looks in. "
@@ -4242,6 +4421,8 @@ class App(tk.Tk):
             "Builds\n"
             "• Builds menu → New Build, or pick a build to open its page: every part in it, "
             "the total cost, and a check for missing core parts.\n"
+            "• “Builds…” (Builds → Manage Builds) lists every build to open, edit or delete; Builds → Edit Build "
+            "and Delete Build do it straight from the menu. Deleting a build keeps its parts.\n"
             "• On a build page, “Save Build File…” writes a .pcbuild file. "
             "File → Open Build File shows any .pcbuild file and can import it.\n\n"
             "Syncing between computers\n"

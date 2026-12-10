@@ -298,11 +298,11 @@ class Server(unittest.TestCase):
         self.assertGreaterEqual(client.server_api(), 3)
 
     def test_command(self):
-        client = app.SyncClient(":memory:", "http://tower:8765/", "a b'c")
+        client = app.SyncClient(":memory:", "http://myserver:8765/", "a b'c")
         cmd = client.scan_command()
         self.assertTrue(cmd.startswith("curl -fsSL -H 'Authorization: Bearer a b'\"'\"'c' "), cmd)
-        self.assertIn("http://tower:8765/api/scan-script | PCSYNC_URL=http://tower:8765 PCSYNC_TOKEN=", cmd)
-        self.assertNotIn("Authorization", app.SyncClient(":memory:", "tower:8765", "").scan_command())
+        self.assertIn("http://myserver:8765/api/scan-script | PCSYNC_URL=http://myserver:8765 PCSYNC_TOKEN=", cmd)
+        self.assertNotIn("Authorization", app.SyncClient(":memory:", "myserver:8765", "").scan_command())
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("curl"), "needs bash and curl")
     def test_end_to_end(self):

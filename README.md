@@ -4,6 +4,7 @@ A desktop app for keeping track of your PC hardware and the builds it goes into.
 
 - Track every part: category, brand, model, serial number, condition, status, location, price and warranty.
 - Group parts into **builds**: desktops, laptops, mini PCs, servers, NAS boxes or single-board computers like a Raspberry Pi. Each build page shows every part in it, the total cost, and which core parts its type still needs.
+- Edit or delete builds straight from the **Builds** window (the **Builds…** button) or the **Builds** menu, without opening each build's page. Deleting a build keeps its parts in your inventory.
 - Save a build as a `.pcbuild` file to share or archive it, and open other people's build files.
 - **Scan This PC:** reads the CPU, motherboard, RAM sticks, graphics cards, drives and monitors of the computer it runs on, then shows every part for you to check before anything is saved (see below).
 - **Scan Another Computer:** run one command or a small script on a Raspberry Pi, an Unraid server or any Linux machine, at its terminal or over SSH, and its hardware comes back to the app for the same review (see below).
@@ -85,8 +86,8 @@ On Linux, RAM stick details need admin rights: the app asks for your password. W
 **File → Scan Another Computer (Pi, Unraid, SSH)…** scans machines that don't run the app: Raspberry Pis, an
 Unraid server, any Linux box. The scan goes through your sync server and opens in the same review window.
 
-**One machine:** the window shows one command. Paste it into the machine's terminal or an SSH session (on Unraid,
-the **>_** icon at the top right of its web page). It downloads the read-only scan script from your sync server,
+**One machine:** the window shows one command, with your sync token hidden (tick **Show** to see it). The token
+comes from Sync Settings; paste a different one into the token box if you like. Paste it into the machine's terminal or an SSH session. It downloads the read-only scan script from your sync server,
 runs it, and sends the results back. Keep the window open: the review opens as soon as the scan arrives.
 
 **Several machines, or no `curl` on them:** click **Save Script…**. It saves `pcscan.sh` with your sync server and
@@ -103,9 +104,9 @@ BUILD_NAME=""    # the build's name in the app. Empty: this machine's hostname.
 Then run it on each machine. Copy it over, or send it straight from your own computer over SSH:
 
 ```bash
-scp pcscan.sh pi@pi400: && ssh pi@pi400 bash pcscan.sh
-ssh pi@pi400 'bash -s' < pcscan.sh                                   # without copying it
-ssh pi@pi400 'bash -s -- --type sbc --name "Pi 400 (desk)"' < pcscan.sh   # settings as options
+scp pcscan.sh user@host: && ssh user@host bash pcscan.sh
+ssh user@host 'bash -s' < pcscan.sh                                      # without copying it
+ssh user@host 'bash -s -- --type sbc --name "Living room Pi"' < pcscan.sh   # settings as options
 ```
 
 Every setting can be given as an option instead: `--url`, `--token`, `--type`, `--name`, and `--print` to print the
@@ -129,10 +130,18 @@ Pis can be scanned in one go and reviewed one by one with **Review Selected**.
 
 The scan needs the sync server from version 1.4 (Docker tab → **Check for Updates**).
 
+## Managing builds
+
+Click **Builds…** in the toolbar (or **Builds → Manage Builds…**, Ctrl+Shift+B) for a list of every build with its
+type, part count and total. Select one and **Open**, **Edit…** (name, type, description, notes), **Save Build
+File…** or **Delete…**; double-click opens it, right-click shows the same choices and the Delete key deletes. The
+**Builds** menu also has **Edit Build** and **Delete Build** submenus. Deleting a build asks first and keeps its
+parts: they stay in your inventory as spares.
+
 ## Build types
 
 Each build has a type: **Desktop**, **Laptop**, **Mini PC**, **Server**, **NAS**, **Single-board computer** or
-**Other**. Set it under **Rename / Notes…** on the build's page (or when making the build). The type decides which
+**Other**. Set it with **Edit Build…** (or when making the build). The type decides which
 core parts the build page checks for:
 
 | Type | Core parts |
@@ -222,7 +231,7 @@ The server keeps everything in its data folder: `sync.db` and a `builds/` folder
 
 On each computer, open **File → Sync Settings…** and enter:
 
-- **Server address:** for example `http://192.168.1.20:8765` or `http://tower:8765`.
+- **Server address:** for example `http://192.168.1.20:8765` or `http://myserver:8765`.
 - **Sync token:** the same token you gave the server.
 - Tick **Sync automatically** and click **Test Connection**, then **Save**.
 

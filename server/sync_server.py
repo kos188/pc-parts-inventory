@@ -21,11 +21,11 @@ API (JSON; send "Authorization: Bearer <SYNC_TOKEN>")
   GET    /api/shared/<name>           -> {name, rev, updated_at, doc}   (rev null if never saved)
   PUT    /api/shared/<name>           body {base_rev, updated_at, doc, force?} -> {rev} | 409 {rev}
          Shared settings for every app; "fields" holds the custom field definitions.
-  GET    /api/scan-script             -> the hardware scan script for the Unraid host (text, bash)
+  GET    /api/scan-script             -> the hardware scan script, pcscan.sh (text, bash)
   POST   /api/scans                   body: the script's output (text) -> {id}
   GET    /api/scans                   -> {"scans": [{id, host, received_at, size}]}  (newest first)
   GET    /api/scans/<id>              -> {id, host, received_at, text}
-         The app's "Scan Unraid Server" gives you a command to run on the server; its scan lands here.
+         The app's "Scan Another Computer" gives you a command to run on a machine; its scan lands here.
 The web page at / lists the builds and lets you download them (browser asks for the token as password).
 """
 
