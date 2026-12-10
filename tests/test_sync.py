@@ -247,6 +247,52 @@ class TestSync(Base):
         self.assertEqual(app.SyncClient(a.path, self.url, TOKEN).check(), 0)
 
 
+class TestRedirects(Base):
+    """A reverse proxy in front of the server that answers every request with a redirect, like one that
+    sends http:// to https://. Uploads (PUT) used to fail with "Server error 301"."""
+
+    def redirector(self, target_base, code=301):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Redirect(BaseHTTPRequestHandler):
+            def handle_any(self):
+                self.send_response(code)
+                self.send_header("Location", target_base + self.path)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            do_GET = do_PUT = do_POST = do_DELETE = handle_any
+
+            def log_message(self, *a):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_follows_redirect_for_uploads_and_remembers_it(self):
+        a = self.computer("a")
+        a.set_setting("sync_url", "placeholder")
+        b = a.create_build("Desk")
+        a.save(part("Ryzen", build_id=b))
+        for code in (301, 308):
+            old = self.redirector(self.url, code)
+            client = app.SyncClient(a.path, old, TOKEN)
+            client.run()
+            self.assertEqual(client.moved_to, self.url)
+        self.assertEqual(a.setting("sync_url"), self.url)  # the next sync goes straight to the new address
+        other = self.computer("b")
+        self.sync(other)
+        self.assertEqual(self.builds(other), {"Desk": ["Ryzen"]})
+
+    def test_refuses_redirect_to_another_server(self):
+        port = self.server.server_address[1]
+        old = self.redirector(f"http://localhost:{port}")  # a different host name: don't send it the token
+        with self.assertRaises(app.SyncError) as ctx:
+            app.SyncClient(self.computer("a").path, old, TOKEN).check()
+        self.assertIn("different address", str(ctx.exception))
+
+
 class TestServer(Base):
     def call(self, method, path, body=None, auth=f"Bearer {TOKEN}"):
         req = urllib.request.Request(self.url + path, method=method,

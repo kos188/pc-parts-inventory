@@ -16,6 +16,7 @@ import sys
 import threading
 import tkinter as tk
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import date, datetime, timezone
@@ -949,6 +950,14 @@ def _ssl_context():
         return ssl.create_default_context()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Hand redirects back to SyncClient.request, which follows them for every method (urllib only
+    follows GET/HEAD/POST, so a PUT to a server behind an http→https proxy failed with "Server error 301")."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def _ts(text):
     """Parse a timestamp for comparing edits; old local-time values are taken as this computer's time."""
     try:
@@ -956,6 +965,10 @@ def _ts(text):
     except ValueError:
         return datetime.min.replace(tzinfo=timezone.utc)
     return t if t.tzinfo else t.astimezone()
+
+
+class _Redirected(Exception):
+    pass
 
 
 class SyncClient:
@@ -973,19 +986,49 @@ class SyncClient:
             self.url = "http://" + self.url
         self.token, self.timeout, self.db_path = token.strip(), timeout, db_path
         self.stats = {"sent": 0, "received": 0, "deleted": 0, "fields": None}
+        self.moved_to = None  # the server's new address, if it redirected us
+        self._opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=_ssl_context()))
+
+    def _follow(self, error, path):
+        """A redirect (e.g. a reverse proxy sending http:// to https://): switch to the new address if it's
+        the same server name and the same API path. Returns True to retry the request there."""
+        from urllib.parse import urlsplit
+        target = error.headers.get("Location", "") if error.headers else ""
+        old, new = urlsplit(self.url + path), urlsplit(urllib.parse.urljoin(self.url + path, target))
+        if not target or not new.path.endswith(path.split("?")[0]) or new.scheme not in ("http", "https"):
+            return False
+        if new.hostname != old.hostname or (old.scheme == "https" and new.scheme == "http"):
+            raise SyncError(f"The sync server sent the app to a different address ({new.scheme}://{new.netloc}). "
+                            "If that's right, enter it in File → Sync Settings.", error.code)
+        base = new.path[: len(new.path) - len(path.split("?")[0])]
+        self.url = self.moved_to = f"{new.scheme}://{new.netloc}{base}".rstrip("/")
+        return True
 
     def request(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(self.url + path, data=data, method=method)
-        req.add_header("Accept", "application/json")
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
-        if self.token:
-            req.add_header("Authorization", f"Bearer {self.token}")
+        for _ in range(4):  # the request, plus a few redirects
+            req = urllib.request.Request(self.url + path, data=data, method=method)
+            req.add_header("Accept", "application/json")
+            if data is not None:
+                req.add_header("Content-Type", "application/json")
+            if self.token:
+                req.add_header("Authorization", f"Bearer {self.token}")
+            try:
+                return self._send(req, method, path)
+            except _Redirected:
+                continue
+        raise SyncError(f"The sync server at {self.url} keeps redirecting. Check the address in Sync Settings.")
+
+    def _send(self, req, method, path):
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout, context=_ssl_context()) as resp:
+            with self._opener.open(req, timeout=self.timeout) as resp:
                 return resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                if self._follow(e, path):
+                    raise _Redirected() from e
+                raise SyncError(f"The sync server redirected {method} {path} somewhere unexpected "
+                                f"({e.headers.get('Location', '?')}). Check the address in Sync Settings.", e.code) from e
             if e.code == 401:
                 raise SyncError("The server rejected the sync token.") from e
             if e.code == 409:
@@ -1009,6 +1052,8 @@ class SyncClient:
         db = Inventory(self.db_path)
         try:
             self._sync(db)
+            if self.moved_to:  # remember the new address, so the next sync goes straight there
+                db.set_setting("sync_url", self.moved_to)
         finally:
             db.conn.close()
         return self.stats
@@ -1656,6 +1701,19 @@ def build_summary(rows):
     return units, total, [c for c in CORE_PARTS if c not in have]
 
 
+def bind_delete_key(window, func):
+    """Delete removes the selected rows; on a Mac also ⌘+Delete (the Mac "delete" key is BackSpace),
+    like moving files to the Trash in Finder. Not while typing in a text box, where those keys edit text."""
+    def handler(event):
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, tk.Text, tk.Spinbox)):
+            return None
+        func()
+        return "break"
+    keys = ["<Delete>"] + (["<Command-BackSpace>", "<Command-Delete>"] if IS_MAC else [])
+    for key in keys:
+        window.bind(key, handler)
+
+
 def bind_shortcut(widget, key, func):
     widget.bind(f"<Control-{key}>", lambda e: func())
     if IS_MAC:
@@ -2216,11 +2274,16 @@ class SyncSettingsDialog(Dialog):
     def test(self):
         self.msg.config(text="Connecting…", foreground=C("muted"))
         self.update_idletasks()
+        client = SyncClient(self.app.db.path, self.url.get(), self.token.get(), timeout=6)
         try:
-            n = SyncClient(self.app.db.path, self.url.get(), self.token.get(), timeout=6).check()
+            n = client.check()
         except SyncError as e:
             return self.msg.config(text=f"✗ {e}", foreground=C("error"))
-        self.msg.config(text=f"✓ Connected. The server has {n} build(s).", foreground=C("ok"))
+        moved = ""
+        if client.moved_to:
+            self.url.set(client.moved_to)
+            moved = f" The server has moved to {client.moved_to}, so the address was updated. Click Save to keep it."
+        self.msg.config(text=f"✓ Connected. The server has {n} build(s).{moved}", foreground=C("ok"))
 
     def on_save(self):
         url = self.url.get().strip()
@@ -2865,7 +2928,7 @@ class BuildWindow(tk.Toplevel):
         self.view = BuildListView(self, app.db)
         self.view.pack(fill="both", expand=True)
         self.view.tree.bind("<Double-1>", lambda e: self.edit_part())
-        self.view.tree.bind("<Delete>", lambda e: self.remove_parts())
+        bind_delete_key(self, self.remove_parts)
         self.protocol("WM_DELETE_WINDOW", self.close)
         bind_shortcut(self, "w", self.close)
         self.reload()
@@ -3049,7 +3112,7 @@ class App(tk.Tk):
         m.add_command(label="Add from Listing…", command=self.add_from_listing)
         m.add_command(label="Edit Part…", command=self.edit_part)
         m.add_command(label="Duplicate Part…", command=self.duplicate_part)
-        m.add_command(label="Delete Part(s)", accelerator="Del", command=self.delete_parts)
+        m.add_command(label="Delete Part(s)", accelerator="⌘⌫" if IS_MAC else "Del", command=self.delete_parts)
         m.add_separator()
         m.add_command(label="Remove Selected from Their Build", command=lambda: self.assign_selected(None))
         m.add_separator()
@@ -3194,7 +3257,7 @@ class App(tk.Tk):
         self.paned.add(frame, weight=4)
         self.tree.bind("<Double-1>", lambda e: self.edit_part())
         self.tree.bind("<Return>", lambda e: self.edit_part())
-        self.tree.bind("<Delete>", lambda e: self.delete_parts())
+        bind_delete_key(self, self.delete_parts)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.show_detail())
         for seq in (["<Button-2>", "<Control-Button-1>"] if IS_MAC else ["<Button-3>"]):
             self.tree.bind(seq, self.popup)
