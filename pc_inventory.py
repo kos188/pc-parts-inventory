@@ -22,6 +22,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import pc_listing
 import pc_scan
 
 IS_MAC = sys.platform == "darwin"
@@ -324,8 +325,13 @@ def scan_rows(scanned, all_fields):
              "use": True} for k, label in SCAN_BASIC]
     rows += [{"key": f"extra:{k}", "label": labels.get(k, k.replace("_", " ").capitalize()), "value": _num_text(v),
               "use": True} for k, v in (scanned.get("extra") or {}).items() if v not in (None, "")]
-    rows += [{"key": f"other:{i}", "label": str(label), "value": str(value), "use": True}
-             for i, (label, value) in enumerate(scanned.get("other") or []) if str(value).strip()]
+    if "price" in scanned:  # listings: the store's price, unticked (it may not be what you paid)
+        rows.insert(4, {"key": "price", "label": "Price paid (each)", "value": str(scanned["price"] or ""),
+                        "use": False})
+    for i, entry in enumerate(scanned.get("other") or []):
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2 and str(entry[1]).strip():
+            rows.append({"key": f"other:{i}", "label": str(entry[0]), "value": str(entry[1]),
+                         "use": bool(entry[2]) if len(entry) > 2 else True})
     return rows
 
 
@@ -337,6 +343,7 @@ def scan_row_is_field(row, category_fields):
 def reviewed_part(category, rows, all_fields, category_fields):
     """Turn reviewed rows into part data for Inventory.save. Returns (data, error)."""
     data = {k: "" for k in FIELDS}
+    data["price"] = None
     data["category"] = category if category in CATEGORIES else "Other"
     defs = {f["key"]: f for f in all_fields}
     extra, specs = {}, []
@@ -344,7 +351,12 @@ def reviewed_part(category, rows, all_fields, category_fields):
         key, value = row["key"], str(row["value"]).strip()
         if not (row["use"] or key in SCAN_REQUIRED) or not value:
             continue
-        if not key.startswith(("extra:", "other:")):
+        if key == "price":
+            price = _to_float(value)
+            if price is None:
+                return None, "Price must be a number."
+            data["price"] = price
+        elif not key.startswith(("extra:", "other:")):
             data[key] = value
         elif scan_row_is_field(row, category_fields):
             clean, err = normalize_field(defs[key[6:]], value)
@@ -366,7 +378,6 @@ def reviewed_part(category, rows, all_fields, category_fields):
     data["serial"] = ", ".join(serials)
     data["extra"] = extra
     data["specs"] = "\n".join(specs)
-    data["price"] = None
     return data, None
 
 
@@ -669,10 +680,10 @@ class Inventory:
                     found[wanted[s.casefold()]] = r
         return found
 
-    def add_scanned(self, parts, build_name="", condition="Used", location="", notes=""):
-        """Save reviewed parts from a scan, optionally in a new build. Returns (build_id or None, part ids)."""
-        build_id = None
-        if build_name.strip():
+    def add_scanned(self, parts, build_name="", condition="Used", location="", notes="", build_id=None):
+        """Save reviewed parts from a scan or listing, in a new build (build_name), an existing one (build_id)
+        or neither. Returns (build_id or None, part ids)."""
+        if build_id is None and build_name.strip():
             build_id = self.create_build(self.unique_build_name(build_name), notes=notes)
         ids = []
         for p in parts:
@@ -680,7 +691,16 @@ class Inventory:
             ids.append(self.save({**p, "price": _to_float(p.get("price")), "condition": condition,
                                   "location": location, "notes": note,
                                   "status": "Installed" if build_id else "In Stock", "build_id": build_id}))
+        if build_id is not None:
+            self._touch(build_id)
         return build_id, ids
+
+    def find_models(self, model):
+        """Parts with this model / part number (case doesn't matter)."""
+        if not str(model or "").strip():
+            return []
+        return self.conn.execute(self.PART_SELECT + " WHERE p.model = ? COLLATE NOCASE",
+                                 (str(model).strip(),)).fetchall()
 
     def known_values(self, column, category=None):
         """Values already used in a column (for suggestions while typing)."""
@@ -2338,10 +2358,12 @@ class ScanReviewDialog(Dialog):
 
     MARKS = {None: "•  To review", "add": "✓  Add", "skip": "✗  Skip"}
 
-    def __init__(self, app, scan):
+    def __init__(self, app, scan, listing=False):
+        """listing=True: one part pasted from a store listing (no new build, no scan file)."""
         comp = scan.get("computer") or {}
-        self.host = comp.get("hostname") or "This PC"
-        super().__init__(app, f"Review Scan – {self.host}")
+        self.listing = listing
+        self.host = comp.get("hostname") or ("Pasted listing" if listing else "This PC")
+        super().__init__(app, "Review Listing" if listing else f"Review Scan – {self.host}")
         self.app, self.db, self.scan = app, app.db, scan
         self.geometry("1120x700")
         self.minsize(900, 540)
@@ -2350,9 +2372,11 @@ class ScanReviewDialog(Dialog):
         for p in scan["parts"]:
             if not isinstance(p, dict):
                 continue
+            dupes = [(f"Serial {s}", r) for s, r in
+                     self.db.find_serials(split_serials(str(p.get("serial") or ""))).items()]
+            dupes += [(f"Model {r['model']}", r) for r in self.db.find_models(p.get("model"))]
             self.items.append({"category": p.get("category") if p.get("category") in CATEGORIES else "Other",
-                               "rows": scan_rows(p, all_fields), "decision": None,
-                               "dupes": self.db.find_serials(split_serials(str(p.get("serial") or ""))),
+                               "rows": scan_rows(p, all_fields), "decision": None, "dupes": dupes,
                                "source": str(p.get("source") or "")})
         self.current = None
         self.row_vars = []  # (row, use_var, value_var) for the part on show
@@ -2360,12 +2384,17 @@ class ScanReviewDialog(Dialog):
 
         machine = " ".join(x for x in (comp.get("maker"), comp.get("model")) if x)
         when = str(scan.get("scanned_at") or "")[:16].replace("T", " ")
-        ttk.Label(body, text=f"Scan of {self.host}", font=("Segoe UI", 14, "bold")).pack(anchor="w")
-        ttk.Label(body, text="  •  ".join(x for x in (machine, comp.get("os"), when and f"scanned {when}") if x),
-                  foreground=C("muted")).pack(anchor="w")
-        ttk.Label(body, wraplength=1050, justify="left", text=(
-            "Check each part on the left. Untick any detail that's wrong or that you don't want saved, fix what "
-            "needs fixing, then choose Add or Skip. Nothing is saved until you click Finish.")).pack(anchor="w", pady=(6, 0))
+        if listing:
+            ttk.Label(body, text="Part from a listing", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+            intro = ("Check what was read from the listing. Ticked details are saved; specs the app couldn't match "
+                     "to a field start unticked, so tick the ones you want kept. Then choose Add or Skip and Finish.")
+        else:
+            ttk.Label(body, text=f"Scan of {self.host}", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+            ttk.Label(body, text="  •  ".join(x for x in (machine, comp.get("os"), when and f"scanned {when}") if x),
+                      foreground=C("muted")).pack(anchor="w")
+            intro = ("Check each part on the left. Untick any detail that's wrong or that you don't want saved, fix "
+                     "what needs fixing, then choose Add or Skip. Nothing is saved until you click Finish.")
+        ttk.Label(body, wraplength=1050, justify="left", text=intro).pack(anchor="w", pady=(6, 0))
         for w in scan.get("warnings") or []:
             ttk.Label(body, text=f"⚠ {w}", foreground=C("warn")).pack(anchor="w")
 
@@ -2374,15 +2403,21 @@ class ScanReviewDialog(Dialog):
         bottom.pack(side="bottom", fill="x", pady=(8, 0))
         opts = ttk.Frame(bottom)
         opts.pack(fill="x")
-        self.use_build = tk.BooleanVar(value=True)
-        self.build_name = tk.StringVar(value=self.db.unique_build_name(self.host))
-        ttk.Checkbutton(opts, text="Put the added parts in a new build:", variable=self.use_build,
-                        command=lambda: build_entry.config(state="normal" if self.use_build.get() else "disabled")
-                        ).pack(side="left")
-        build_entry = ttk.Entry(opts, textvariable=self.build_name, width=24)
-        build_entry.pack(side="left", padx=(4, 16))
+        self.use_build = tk.BooleanVar(value=not listing)
+        self.build_name = tk.StringVar(value="" if listing else self.db.unique_build_name(self.host))
+        self.existing_build = tk.StringVar(value="(none)")
+        if listing:
+            ttk.Label(opts, text="Build:").pack(side="left")
+            ttk.Combobox(opts, textvariable=self.existing_build, state="readonly", width=22,
+                         values=["(none)", *[b["name"] for b in self.db.builds()]]).pack(side="left", padx=(4, 16))
+        else:
+            ttk.Checkbutton(opts, text="Put the added parts in a new build:", variable=self.use_build,
+                            command=lambda: build_entry.config(state="normal" if self.use_build.get() else "disabled")
+                            ).pack(side="left")
+            build_entry = ttk.Entry(opts, textvariable=self.build_name, width=24)
+            build_entry.pack(side="left", padx=(4, 16))
         ttk.Label(opts, text="Condition:").pack(side="left")
-        self.condition = tk.StringVar(value="Used")
+        self.condition = tk.StringVar(value="New" if listing else "Used")
         ttk.Combobox(opts, textvariable=self.condition, values=CONDITIONS, state="readonly",
                      width=11).pack(side="left", padx=(4, 16))
         ttk.Label(opts, text="Location:").pack(side="left")
@@ -2391,7 +2426,8 @@ class ScanReviewDialog(Dialog):
                              width=16).pack(side="left", padx=4)
         buttons = ttk.Frame(bottom)
         buttons.pack(fill="x", pady=(10, 0))
-        ttk.Button(buttons, text="Save Scan File…", command=self.save_file).pack(side="left")
+        if not listing:
+            ttk.Button(buttons, text="Save Scan File…", command=self.save_file).pack(side="left")
         self.progress = ttk.Label(buttons, foreground=C("muted"))
         self.progress.pack(side="left", padx=12)
         ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="right")
@@ -2405,9 +2441,26 @@ class ScanReviewDialog(Dialog):
         self.tree.configure(selectmode="browse", style=self.list_style())
         self.tree.tag_configure("add", foreground=C("ok"))
         self.tree.tag_configure("skip", foreground=C("faded"))
-        pane.add(frame, weight=2)
-        self.panel = ttk.Frame(pane, padding=(14, 0, 0, 0))
-        pane.add(self.panel, weight=3)
+        right = ttk.Frame(pane, padding=(0 if listing else 14, 0, 0, 0))
+        if not listing:  # a listing is one part: no list needed
+            pane.add(frame, weight=2)
+        pane.add(right, weight=3)
+        # The details scroll (a part can have more specs than fit); Add / Skip stay put underneath.
+        self.actions = ttk.Frame(right)
+        self.actions.pack(side="bottom", fill="x", pady=(10, 0))
+        self.canvas = tk.Canvas(right, highlightthickness=0, borderwidth=0,
+                                background=ttk.Style().lookup("TFrame", "background") or C("text_bg"))
+        scroll = ttk.Scrollbar(right, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.panel = ttk.Frame(self.canvas, padding=(0, 0, 10, 0))
+        inner = self.canvas.create_window(0, 0, window=self.panel, anchor="nw")
+        self.panel.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(inner, width=e.width))
+        self.bind("<MouseWheel>", self.on_wheel)
+        self.bind("<Button-4>", self.on_wheel)
+        self.bind("<Button-5>", self.on_wheel)
         for i, _ in enumerate(self.items):
             self.tree.insert("", "end", iid=str(i))
             self.update_row(i)
@@ -2415,9 +2468,27 @@ class ScanReviewDialog(Dialog):
         self.protocol("WM_DELETE_WINDOW", self.cancel)
         self.bind("<Escape>", lambda e: self.cancel())
         self.update_progress()
-        if self.items:
+        if listing and self.items:
+            self.current = 0
+            self.show()
+        elif self.items:
             self.tree.selection_set("0")
         self.run(self.tree)
+
+    def on_wheel(self, event):
+        """Scroll the details when the pointer is over them."""
+        if not str(event.widget).startswith(str(self.canvas)):
+            return None
+        if self.canvas.yview() == (0.0, 1.0):
+            return "break"  # everything fits
+        if event.num in (4, 5):
+            step = -1 if event.num == 4 else 1
+        else:
+            step = -1 if event.delta > 0 else 1
+            if IS_MAC:
+                step = -event.delta if abs(event.delta) < 10 else step
+        self.canvas.yview_scroll(step * (1 if IS_MAC else 3), "units")
+        return "break"
 
     # ---- the list
     def list_style(self):
@@ -2478,8 +2549,9 @@ class ScanReviewDialog(Dialog):
         self.update_row(self.current)
 
     def show(self):
-        for w in self.panel.winfo_children():
+        for w in [*self.panel.winfo_children(), *self.actions.winfo_children()]:
             w.destroy()
+        self.canvas.yview_moveto(0)
         self.row_vars = []
         item = self.items[self.current]
         panel = self.panel
@@ -2496,10 +2568,12 @@ class ScanReviewDialog(Dialog):
             ttk.Label(top, text=f"read from {item['source']}", foreground=C("muted")).pack(side="right")
         r = 1
         if item["dupes"]:
-            lines = [f"Serial {s} is already in your inventory: #{p['id']} {p['manufacturer'] or ''} {p['name']}"
+            lines = [f"{what} is already in your inventory: #{p['id']} {p['manufacturer'] or ''} {p['name']}"
                      + (f" (in build “{p['build_name']}”)" if p["build_name"] else "")
-                     for s, p in item["dupes"].items()]
-            ttk.Label(panel, text="⚠ " + "\n⚠ ".join(lines) + "\nYou probably want to skip this one.",
+                     for what, p in item["dupes"]]
+            advice = ("Add it anyway if you bought another one." if all(w.startswith("Model") for w, _ in item["dupes"])
+                      else "You probably want to skip this one.")
+            ttk.Label(panel, text="⚠ " + "\n⚠ ".join(lines) + "\n" + advice,
                       foreground=C("warn"), justify="left", wraplength=560).grid(row=r, column=0, columnspan=3,
                                                                                 sticky="w", pady=(0, 6))
             r += 1
@@ -2556,8 +2630,7 @@ class ScanReviewDialog(Dialog):
             for row in other:
                 add_row(row)
 
-        buttons = ttk.Frame(panel)
-        buttons.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(16, 0))
+        buttons = self.actions
         try:
             ttk.Style().layout("Accent.TButton")
             accent = "Accent.TButton"
@@ -2607,7 +2680,8 @@ class ScanReviewDialog(Dialog):
     def cancel(self):
         self.store()
         if any(it["decision"] for it in self.items) and not messagebox.askyesno(
-                "Close without saving?", "Close the review? Nothing from this scan will be added.", parent=self):
+                "Close without saving?", "Close the review? Nothing from this "
+                + ("listing" if self.listing else "scan") + " will be added.", parent=self):
             return
         self.destroy()
 
@@ -2630,11 +2704,100 @@ class ScanReviewDialog(Dialog):
             parts.append(data)
         if not parts:
             return self.destroy()
+        if self.listing:
+            existing = self.db.build_by_name(self.existing_build.get())
+            self.result = self.db.add_scanned(parts, "", self.condition.get(), self.location.get().strip(), "",
+                                              build_id=existing["id"] if existing else None)
+            return self.destroy()
         build = self.build_name.get().strip() if self.use_build.get() else ""
         when = str(self.scan.get("scanned_at") or "")[:10]
         note = f"Added from a scan of {self.host}" + (f" on {when}" if when else "") + "."
         self.result = self.db.add_scanned(parts, build, self.condition.get(), self.location.get().strip(), note)
         self.destroy()
+
+
+class PasteListingDialog(Dialog):
+    """Paste text copied from a store listing. result = (part dict, url)."""
+
+    def __init__(self, app):
+        super().__init__(app, "Add from Listing")
+        self.geometry("760x560")
+        body = self.body
+        mod = "⌘" if IS_MAC else "Ctrl+"
+        ttk.Label(body, text="Paste a store listing", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        ttk.Label(body, justify="left", wraplength=720, text=(
+            f"On the listing page (Amazon, Newegg, eBay…) press {mod}A then {mod}C to copy the whole page, and paste "
+            f"it below with {mod}V. Copying just the title and the spec table works too, and so does the "
+            "“Copy Specs” bookmark (Help → Copy Specs Bookmark…). You'll check everything before it's saved."
+        )).pack(anchor="w", pady=(4, 8))
+        url_row = ttk.Frame(body)
+        url_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(url_row, text="Listing address (optional):").pack(side="left")
+        self.url = tk.StringVar()
+        ttk.Entry(url_row, textvariable=self.url).pack(side="left", fill="x", expand=True, padx=(6, 0))
+        buttons = ttk.Frame(body)
+        buttons.pack(side="bottom", fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="Paste from Clipboard", command=self.paste).pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="Read Listing", command=self.on_ok).pack(side="right", padx=6)
+        self.text = make_text(body, height=16, wrap="word", undo=True)
+        self.text.pack(fill="both", expand=True)
+        bind_shortcut(self, "Return", self.on_ok)
+        self.run(self.text)
+
+    def paste(self):
+        try:
+            clip = self.clipboard_get()
+        except tk.TclError:
+            return messagebox.showinfo("Clipboard is empty", "Copy the listing in your browser first.", parent=self)
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", clip)
+        if not self.url.get().strip():
+            m = re.search(r"https?://\S+", clip)
+            if m:
+                self.url.set(m.group())
+
+    def on_ok(self):
+        text = self.text.get("1.0", "end").strip()
+        if not text:
+            return messagebox.showinfo("Nothing pasted", "Paste the listing text first.", parent=self)
+        try:
+            part = pc_listing.parse_listing(text, self.url.get().strip())
+        except ValueError as e:
+            return messagebox.showerror("Couldn't read the listing", str(e), parent=self)
+        self.result = (part, self.url.get().strip())
+        self.destroy()
+
+
+class BookmarkletDialog(Dialog):
+    """How to set up the "Copy Specs" browser bookmark."""
+
+    def __init__(self, app):
+        super().__init__(app, "Copy Specs Bookmark")
+        body = self.body
+        ttk.Label(body, text="“Copy Specs” bookmark", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        ttk.Label(body, justify="left", wraplength=620, text=(
+            "A bookmark that copies just a listing's title and spec tables, cleaner than copying the whole page. "
+            "It runs in your own browser on the page you're looking at, so it works on Amazon too.\n\n"
+            "1. Click “Copy Bookmark Code” below.\n"
+            "2. In your browser, add a new bookmark (right-click the bookmarks bar → Add page…). "
+            "Name it “Copy Specs” and paste the code as its URL.\n"
+            "3. On a listing, click the bookmark, then here use Parts → Add from Listing… → Paste from Clipboard."
+        )).pack(anchor="w", pady=(4, 10))
+        code = make_text(body, height=6, width=80, wrap="char")
+        code.insert("1.0", pc_listing.COPY_SPECS_BOOKMARKLET)
+        code.config(state="disabled")
+        code.pack(fill="both", expand=True)
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="Close", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="Copy Bookmark Code", command=self.copy).pack(side="right", padx=6)
+        self.run()
+
+    def copy(self):
+        self.clipboard_clear()
+        self.clipboard_append(pc_listing.COPY_SPECS_BOOKMARKLET)
+        messagebox.showinfo("Copied", "Now paste it as the URL of a new bookmark.", parent=self)
 
 
 # --------------------------------------------------------------------------- build pages
@@ -2883,6 +3046,7 @@ class App(tk.Tk):
         m = tk.Menu(menubar, tearoff=0)
         m.add_command(label="Add Part…", accelerator=f"{mod}+N", command=self.add_part)
         m.add_command(label="Scan This PC…", command=self.scan_this_pc)
+        m.add_command(label="Add from Listing…", command=self.add_from_listing)
         m.add_command(label="Edit Part…", command=self.edit_part)
         m.add_command(label="Duplicate Part…", command=self.duplicate_part)
         m.add_command(label="Delete Part(s)", accelerator="Del", command=self.delete_parts)
@@ -2900,6 +3064,7 @@ class App(tk.Tk):
 
         m = tk.Menu(menubar, tearoff=0)
         m.add_command(label="How to Use…", command=self.show_help)
+        m.add_command(label="Copy Specs Bookmark…", command=lambda: BookmarkletDialog(self))
         m.add_separator()
         m.add_command(label="Check for Updates…", command=lambda: self.check_updates(manual=True))
         self.auto_update_var = tk.BooleanVar(value=self.db.setting("update_check", "1") == "1")
@@ -3360,6 +3525,16 @@ class App(tk.Tk):
             self.review_scan(value)
         self.after(150, poll)
 
+    def add_from_listing(self):
+        pasted = PasteListingDialog(self).result
+        if not pasted:
+            return
+        part, url = pasted
+        result = ScanReviewDialog(self, {"computer": {}, "parts": [part]}, listing=True).result
+        if result:
+            build_id, ids = result
+            self.data_changed(select_id=ids[0] if ids else None)
+
     def open_scan_file(self):
         path = filedialog.askopenfilename(filetypes=[("PC scan file", "*.pcscan"), ("All files", "*.*")])
         if not path:
@@ -3560,7 +3735,8 @@ class App(tk.Tk):
             "• Add every part you own with “+ Add Part”.\n"
             "• Right-click parts to add them to a build or take them out.\n"
             "• “Scan This PC” reads this computer's CPU, board, RAM, graphics, drives and monitors. "
-            "You check each part (untick or fix any detail) and choose Add or Skip before anything is saved.\n\n"
+            "You check each part (untick or fix any detail) and choose Add or Skip before anything is saved.\n"
+            "• “Add from Listing” reads a part from a store page you've copied (Ctrl+A, Ctrl+C) and pasted in.\n\n"
             "Finding parts\n"
             "• The button next to the search box picks which fields search looks in. "
             "Every word you type must match.\n"

@@ -6,6 +6,7 @@ A desktop app for keeping track of your PC hardware and the builds it goes into.
 - Group parts into **builds**. Each build page shows every part in it, the total cost, and which core parts are missing.
 - Save a build as a `.pcbuild` file to share or archive it, and open other people's build files.
 - **Scan This PC:** reads the CPU, motherboard, RAM sticks, graphics cards, drives and monitors of the computer it runs on, then shows every part for you to check before anything is saved (see below).
+- **Add from Listing:** copy a store page (Amazon, Newegg, eBay…) and paste it in; the app picks out the brand, model and specs for you to check (see below).
 - Import and export your parts as CSV.
 - **Sync builds between computers** (for example a desktop and a MacBook) through a small server you run in Docker or on Unraid.
 - **Custom fields** for each kind of part, for example socket, cores and clock speeds for CPUs, PCIe or MXM for GPUs, DIMM or SODIMM and capacity for RAM, and capacity and form factor for drives. A set of common fields comes built in. Add your own under **Parts → Custom Fields…** (text, number with a unit, choice list, or size in MB/GB/TB). They show in a **Key Specs** column, and you can search them.
@@ -56,6 +57,26 @@ That writes the scan and quits without touching any database. Back on your own c
 opens the same review window. `python pc_scan.py my-pc.pcscan` does the same from source.
 
 On Linux (from source), RAM stick details need root. Without it you get the total memory only.
+
+## Adding a part from a store listing
+
+**Parts → Add from Listing…** reads a part from a listing you've copied in your browser. The app doesn't
+download the page itself: stores like Amazon block automated requests and their terms forbid scraping.
+
+1. On the listing, press **Ctrl+A** then **Ctrl+C** (**⌘A**, **⌘C** on a Mac) to copy the whole page.
+   Copying just the title and the spec table works too.
+2. In the app, click **Paste from Clipboard** (and paste the page address too, if you like), then **Read Listing**.
+3. Check the part in the review window. Brand, model number, category and the specs that match your fields
+   (capacity, DDR type, speed, socket, VRAM, wattage…) are filled in and ticked. RAM kits such as "32GB (2x16GB)"
+   become quantity 2 of 16 GB. Everything else on the listing (series, colour, ASIN…) starts **unticked**, so only
+   what you tick is saved. The store's price is offered but unticked, since it may not be what you paid.
+4. Pick a build if it goes in one, then **Add This Part** and **Finish**.
+
+If the model number is already in your inventory, the review warns you.
+
+**Copy Specs bookmark (optional):** **Help → Copy Specs Bookmark…** gives you a browser bookmark. Clicked on a listing, it
+copies only the title, the spec tables and the page's product data, which is cleaner than copying the whole page.
+It runs in your own browser on the page you're already looking at.
 
 ## Syncing builds between computers
 
@@ -134,7 +155,7 @@ The tag's **Build apps** run tests and builds both apps, then creates a GitHub R
 ## Development
 
 ```bash
-python -m unittest discover -s tests -v   # database, build files, scanning, two-computer sync and server tests
+python -m unittest discover -s tests -v   # database, build files, scanning, listings, two-computer sync and server tests
 ```
 
 Server API: see the docstring at the top of [`server/sync_server.py`](server/sync_server.py).
