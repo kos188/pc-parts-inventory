@@ -28,7 +28,7 @@ import pc_scan
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
 
-APP_VERSION = "1.3.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
+APP_VERSION = "1.4.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
 UPDATE_REPO = "kos188/pc-parts-inventory"
 
 
