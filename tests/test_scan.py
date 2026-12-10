@@ -145,6 +145,26 @@ class Helpers(unittest.TestCase):
         self.assertEqual(pc_scan.cpu_socket("LGA 1700"), "LGA1700")
 
 
+class Naming(unittest.TestCase):
+    """Fixes from the first real scan (an MSI X870E board, TeamGroup and HGST drives)."""
+
+    def test_board_code_moves_to_model(self):
+        self.assertEqual(pc_scan.split_board_code("MAG X870E TOMAHAWK WIFI (MS-7E59)"),
+                         ("MAG X870E TOMAHAWK WIFI", "MS-7E59"))
+        self.assertEqual(pc_scan.split_board_code("ROG STRIX B650E-F GAMING WIFI"),
+                         ("ROG STRIX B650E-F GAMING WIFI", "ROG STRIX B650E-F GAMING WIFI"))
+
+    def test_brand_not_repeated(self):
+        drive = pc_scan.storage_part("TEAM TM8FP4004T", "X1", 4000787030016, "NVMe", "ssd", "", "test")
+        self.assertEqual((drive["manufacturer"], drive["name"]), ("TeamGroup", "TM8FP4004T"))
+
+    def test_drive_prefixes(self):
+        drive = pc_scan.storage_part("HUH721212ALE600", "X2", 12000138625024, "SATA", "hdd", "", "test")
+        self.assertEqual((drive["manufacturer"], drive["extra"]["capacity"]), ("HGST", "12 TB"))
+        self.assertEqual(pc_scan.storage_part("HGST HUH721212ALE600", "", 1, "SATA", "hdd", "", "t")["manufacturer"],
+                         "HGST")
+
+
 class Windows(unittest.TestCase):
     def setUp(self):
         self.computer, parts = pc_scan.parse_windows(WINDOWS)
@@ -293,6 +313,15 @@ class Review(unittest.TestCase):
         self.assertEqual(data["extra"], {})
         self.assertIn("Cores: 8", data["specs"])
         self.assertFalse(scan_row_is_field({"key": "extra:cores"}, []))
+
+
+class CoreParts(unittest.TestCase):
+    def test_cooler_is_core(self):
+        from pc_inventory import build_summary
+        rows = [{"category": c, "quantity": 1, "price": None, "status": "Installed"}
+                for c in ("CPU", "Motherboard", "RAM", "Storage", "PSU", "Case")]
+        self.assertEqual(build_summary(rows)[2], ["CPU Cooler"])
+        self.assertEqual(build_summary(rows + [{**rows[0], "category": "CPU Cooler"}])[2], [])
 
 
 class Saving(unittest.TestCase):

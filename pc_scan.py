@@ -52,7 +52,7 @@ VENDORS = [  # (pattern, nice name), checked in order
     (r"team ?group|^team\b", "TeamGroup"), (r"western digital|^wdc?\b", "Western Digital"), (r"seagate", "Seagate"),
     (r"toshiba|kioxia", "Kioxia/Toshiba"), (r"sandisk", "SanDisk"), (r"^lg\b|goldstar", "LG"), (r"benq", "BenQ"),
     (r"viewsonic", "ViewSonic"), (r"^aoc\b", "AOC"), (r"supermicro", "Supermicro"), (r"biostar", "Biostar"),
-    (r"^sabrent", "Sabrent"), (r"^adata|^xpg\b", "ADATA"), (r"^patriot", "Patriot"), (r"^lexar", "Lexar"),
+    (r"^hgst|hitachi", "HGST"), (r"^sabrent", "Sabrent"), (r"^adata|^xpg\b", "ADATA"), (r"^patriot", "Patriot"), (r"^lexar", "Lexar"),
 ]
 
 # JEDEC codes some firmware reports instead of a RAM maker's name (Windows, older Macs).
@@ -83,6 +83,14 @@ MONITOR_VENDORS = {"DEL": "Dell", "SAM": "Samsung", "SEC": "Samsung", "GSM": "LG
                    "SNY": "Sony", "IVM": "iiyama", "NEC": "NEC", "EIZ": "EIZO", "ENC": "EIZO", "HKC": "HKC",
                    "AOR": "Alienware", "XMI": "Xiaomi", "MEG": "Monoprice", "SHP": "Sharp", "BOE": "BOE",
                    "AUO": "AU Optronics", "CMN": "Innolux", "IQU": "Innocn", "KOE": "Koorui", "PNP": ""}
+
+# Drive model number prefixes, for drives whose name doesn't start with the maker.
+DRIVE_PREFIXES = [("HUH", "HGST"), ("HUS", "HGST"), ("HDS", "HGST"), ("HDN", "HGST"), ("WUH", "Western Digital"),
+                  ("WUS", "Western Digital"), ("CT", "Crucial"), ("SSDPE", "Intel"), ("SSDSC", "Intel"),
+                  ("SA400", "Kingston"), ("SNV", "Kingston"), ("SKC", "Kingston"), ("SFYR", "Kingston"),
+                  ("TM8", "TeamGroup"), ("T253", "TeamGroup"), ("MTFD", "Micron"), ("HFS", "SK hynix"),
+                  ("SHGP", "SK hynix"), ("ZA", "Seagate"), ("DT01", "Toshiba"), ("MG0", "Toshiba"),
+                  ("SDSS", "SanDisk"), ("ADATA", "ADATA")]
 
 SMBIOS_MEMORY = {20: "DDR", 21: "DDR2", 24: "DDR3", 26: "DDR4", 29: "LPDDR3", 30: "LPDDR4", 34: "DDR5",
                  35: "LPDDR5"}
@@ -130,9 +138,22 @@ def known_vendor(text):
 
 
 def strip_brand(name, brand):
-    if brand and name.lower().startswith(brand.lower() + " "):
+    """'Samsung SSD 990 PRO' -> 'SSD 990 PRO' when the brand is Samsung; also 'TEAM X' when it's TeamGroup."""
+    if not brand:
+        return name
+    if name.lower().startswith(brand.lower() + " "):
         return name[len(brand) + 1:]
+    first, _, rest = name.partition(" ")
+    if rest and known_vendor(first) == brand:
+        return rest
     return name
+
+
+def split_board_code(product):
+    """'MAG X870E TOMAHAWK WIFI (MS-7E59)' -> ('MAG X870E TOMAHAWK WIFI', 'MS-7E59')."""
+    product = clean(product)
+    m = re.fullmatch(r"(.+?)\s*\(([A-Z]{1,4}-?[0-9A-Z]{3,6})\)", product)
+    return (m.group(1), m.group(2)) if m else (product, product)
 
 
 def num(value):
@@ -350,7 +371,8 @@ def parse_windows(raw):
 
     for b in as_list(raw.get("board")):
         ram_types = {r["extra"].get("ram_type") for r in ram} - {"", None}
-        parts.append(part("Motherboard", b.get("Product"), b.get("Manufacturer"), model=b.get("Product"),
+        board_name, board_code = split_board_code(b.get("Product"))
+        parts.append(part("Motherboard", board_name, b.get("Manufacturer"), model=board_code,
                           serial=b.get("SerialNumber"),
                           fields={"chipset": board_chipset(b.get("Product")),
                                   "ram_type": ram_types.pop() if len(ram_types) == 1 else "",
@@ -423,6 +445,8 @@ def storage_part(model, serial, size, bus, media, firmware, source):
         brand = "Western Digital"
     elif not brand and re.match(r"(MZ-|MZV|MZ7)", model):
         brand = "Samsung"
+    elif not brand:
+        brand = next((nice for prefix, nice in DRIVE_PREFIXES if model.upper().startswith(prefix)), "")
     if bus == "USB":
         kind = "USB / External"
     elif bus == "NVMe" or "nvme" in model.lower():
@@ -614,7 +638,8 @@ def parse_linux(raw):
                           source="/proc/cpuinfo"))
 
     if clean(dmi.get("board_name")):
-        parts.append(part("Motherboard", dmi["board_name"], dmi.get("board_vendor"), model=dmi["board_name"],
+        board_name, board_code = split_board_code(dmi["board_name"])
+        parts.append(part("Motherboard", board_name, dmi.get("board_vendor"), model=board_code,
                           serial=dmi.get("board_serial"), fields={"chipset": board_chipset(dmi["board_name"])},
                           other=[("Revision", clean(dmi.get("board_version"))), ("BIOS", clean(dmi.get("bios_version")))],
                           source="/sys/class/dmi"))

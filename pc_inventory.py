@@ -55,7 +55,7 @@ CATEGORIES = [
     "CPU Cooler", "Case Fan", "Monitor", "Peripheral", "Cable/Adapter", "Other",
 ]
 # Parts every working PC needs (GPU is optional because of integrated graphics).
-CORE_PARTS = ["CPU", "Motherboard", "RAM", "Storage", "PSU", "Case"]
+CORE_PARTS = ["CPU", "CPU Cooler", "Motherboard", "RAM", "Storage", "PSU", "Case"]
 CONDITIONS = ["New", "Like New", "Used", "Refurbished", "Faulty"]
 STATUSES = ["In Stock", "Installed", "Reserved", "For Sale", "Sold", "RMA"]
 
@@ -565,7 +565,7 @@ class Inventory:
     def set_search_in(self, keys):
         self.set_setting("search_in", json.dumps(sorted(keys) if keys else None))
 
-    def search_texts(self, row, keys=None):
+    def search_texts(self, row, keys=None, defs=None):
         """The pieces of text a part can be found by, limited to the chosen fields."""
         out = []
         for key, _ in SEARCH_COLUMNS:
@@ -573,7 +573,8 @@ class Inventory:
                 v = row["build_name"] if key == "build" else row[key]
                 if v not in (None, ""):
                     out.append(str(v))
-        defs = {f["key"]: f for f in self.fields()}
+        if defs is None:
+            defs = {f["key"]: f for f in self.fields()}
         for k, v in part_extra(row).items():
             if keys is None or f"field:{k}" in keys:
                 out.append(_num_text(v))
@@ -603,8 +604,10 @@ class Inventory:
         rows = self.conn.execute(sql + " ORDER BY p.category, p.manufacturer, p.name", args).fetchall()
         words = text.casefold().split()
         if words:
+            defs = {f["key"]: f for f in self.fields()}
+
             def hit(r):
-                hay = "\n".join(self.search_texts(r, search_in)).casefold()
+                hay = "\n".join(self.search_texts(r, search_in, defs)).casefold()
                 return all(w in hay for w in words)
             rows = [r for r in rows if hit(r)]
         return rows
@@ -1256,7 +1259,13 @@ def C(key):
     return PALETTES[THEME["mode"]][key]
 
 
-def system_prefers_dark():
+def system_prefers_dark(root=None):
+    """root: a Tk window. On macOS, Tk can answer directly, without starting a process every check."""
+    if IS_MAC and root is not None:
+        try:
+            return bool(int(root.tk.call("::tk::unsupported::MacWindowStyle", "isdark", ".")))
+        except (tk.TclError, ValueError):
+            pass  # older Tk: ask the system below
     try:
         if sys.platform == "win32":
             import winreg
@@ -1286,11 +1295,36 @@ def style_titlebar(win):
             if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value),
                                                           ctypes.sizeof(value)) == 0:
                 break
-        # Nudge Windows to repaint the title bar now.
-        win.wm_attributes("-alpha", 0.99)
-        win.wm_attributes("-alpha", 1.0)
+        # Ask Windows to redraw the frame now. (Toggling -alpha also works but can leave the window
+        # "layered", which makes every redraw and resize of it much slower.)
+        flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE NOMOVE NOZORDER NOACTIVATE FRAMECHANGED
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, flags)
     except (AttributeError, OSError, tk.TclError):
         pass
+
+
+def resource_path(name):
+    """A file shipped with the app (PyInstaller unpacks them into sys._MEIPASS)."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / name
+
+
+def set_app_icon(root):
+    """Use the app's icon for every window and the taskbar, instead of Tk's feather."""
+    if IS_WIN:
+        try:  # its own taskbar group, so Windows doesn't show python.exe's icon when run from source
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PCPartsInventory.App")
+        except (AttributeError, OSError):
+            pass
+    images = []
+    for size in (256, 48, 32, 16):
+        try:
+            images.append(tk.PhotoImage(master=root, file=str(resource_path(f"icons/icon-{size}.png"))))
+        except tk.TclError:
+            pass
+    if images:
+        root.iconphoto(True, *images)
+        root._app_icons = images  # keep a reference, or Tk drops the images
 
 
 def style_text(widget):
@@ -2368,7 +2402,7 @@ class ScanReviewDialog(Dialog):
         pane.pack(fill="both", expand=True, pady=(8, 0))
         frame, self.tree = make_tree(pane, [("state", "Review", 135, "w"), ("category", "Category", 95, "w"),
                                             ("name", "Part", 260, "w")])
-        self.tree.configure(selectmode="browse")
+        self.tree.configure(selectmode="browse", style=self.list_style())
         self.tree.tag_configure("add", foreground=C("ok"))
         self.tree.tag_configure("skip", foreground=C("faded"))
         pane.add(frame, weight=2)
@@ -2386,6 +2420,17 @@ class ScanReviewDialog(Dialog):
         self.run(self.tree)
 
     # ---- the list
+    def list_style(self):
+        """A Treeview style whose selected rows keep their own text colour.
+
+        Themes colour selected text through the style, which beats the row's tag colour, so a selected
+        "✓ Add" row would turn plain white like an unreviewed one."""
+        style = ttk.Style(self)
+        keep = [m for m in style.map("Treeview", "foreground")
+                if not any("selected" in str(state) for state in m[:-1])]
+        style.map("ScanReview.Treeview", foreground=keep or [("disabled", C("faded"))])
+        return "ScanReview.Treeview"
+
     def item_name(self, item):
         values = {r["key"]: r["value"] for r in item["rows"]}
         return " ".join(x for x in (values.get("manufacturer", ""), values.get("name", "")) if x) or "(no name)"
@@ -2454,7 +2499,7 @@ class ScanReviewDialog(Dialog):
             lines = [f"Serial {s} is already in your inventory: #{p['id']} {p['manufacturer'] or ''} {p['name']}"
                      + (f" (in build “{p['build_name']}”)" if p["build_name"] else "")
                      for s, p in item["dupes"].items()]
-            ttk.Label(panel, text="⚠ " + "\n⚠ ".join(lines) + "\nYou probably want to Skip this one.",
+            ttk.Label(panel, text="⚠ " + "\n⚠ ".join(lines) + "\nYou probably want to skip this one.",
                       foreground=C("warn"), justify="left", wraplength=560).grid(row=r, column=0, columnspan=3,
                                                                                 sticky="w", pady=(0, 6))
             r += 1
@@ -2628,7 +2673,8 @@ class BuildListView(ttk.Frame):
         elif missing:
             self.check_lbl.config(text="Missing core parts: " + ", ".join(missing), foreground=C("warn"))
         else:
-            self.check_lbl.config(text="✓ Has all the core parts (CPU, motherboard, RAM, storage, PSU, case)",
+            self.check_lbl.config(text="✓ Has all the core parts (" + ", ".join(
+                                      c if c in ("CPU", "RAM", "PSU") else c.lower() for c in CORE_PARTS) + ")",
                                   foreground=C("ok"))
         self.total_lbl.config(text=f"{len(rows)} line(s)  •  {units} item(s)  •  Total spent: {money(total)}")
         if not self.tree.saved_layout:  # until you size the columns yourself, fit them to the parts
@@ -2756,6 +2802,7 @@ class App(tk.Tk):
         super().__init__()
         self.db = db
         self.title("PC Parts Inventory")
+        set_app_icon(self)
         self.geometry("1240x700")
         self.minsize(900, 450)
         self.sort_col, self.sort_desc = None, False
@@ -2801,7 +2848,8 @@ class App(tk.Tk):
         bind_shortcut(self, "b", self.new_build)
         bind_shortcut(self, "o", self.open_build_file)
         bind_shortcut(self, "f", lambda: self.search_entry.focus_set())
-        self.search_var.trace_add("write", lambda *_: self.refresh())
+        self._search_job = None
+        self.search_var.trace_add("write", lambda *_: self._search_soon())
         self.bind("<F5>", lambda e: self.sync_now())
         self.apply_theme()  # also loads the data
         if not self.tree.saved_layout:
@@ -2906,7 +2954,7 @@ class App(tk.Tk):
     # ---- appearance
     def _set_theme_mode(self):
         pref = self.theme_var.get()
-        dark = system_prefers_dark() if pref == "system" else pref == "dark"
+        dark = system_prefers_dark(self) if pref == "system" else pref == "dark"
         THEME["mode"] = "dark" if dark and self.sv_ttk else "light"
         if self.sv_ttk:
             self.sv_ttk.set_theme(THEME["mode"])
@@ -2928,7 +2976,7 @@ class App(tk.Tk):
 
     def _follow_system_theme(self):
         if self.theme_var.get() == "system" and self.sv_ttk:
-            want = "dark" if system_prefers_dark() else "light"
+            want = "dark" if system_prefers_dark(self) else "light"
             if want != THEME["mode"]:
                 self.apply_theme()
         self.after(10_000, self._follow_system_theme)
@@ -3048,6 +3096,16 @@ class App(tk.Tk):
 
     def manage_fields(self):
         FieldManager(self, self, None)
+
+    def _search_soon(self):
+        """Refresh once typing pauses, not on every key (each refresh redraws the whole table)."""
+        if self._search_job:
+            self.after_cancel(self._search_job)
+        self._search_job = self.after(150, self._search_now)
+
+    def _search_now(self):
+        self._search_job = None
+        self.refresh()
 
     def clear_filters(self):
         self.cat_var.set("All")

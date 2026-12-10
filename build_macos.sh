@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 python3 -m venv .buildenv
 .buildenv/bin/python -m pip install -q --upgrade pip pyinstaller sv-ttk certifi pillow
 
-.buildenv/bin/pyinstaller --noconfirm --windowed --collect-data sv_ttk --icon icon.png \
+.buildenv/bin/pyinstaller --noconfirm --windowed --collect-data sv_ttk --add-data "icons:icons" --icon icon.png \
   --name "PC Parts Inventory" \
   --osx-bundle-identifier com.example.pcpartsinventory \
   pc_inventory.py
