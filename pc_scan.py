@@ -3,7 +3,8 @@
 Uses only what the operating system already has:
   Windows  PowerShell + CIM (Win32_Processor, MSFT_PhysicalDisk, WmiMonitorID, ...)
   macOS    system_profiler and sysctl
-  Linux    /proc, /sys/class/dmi, lsblk and lspci (best effort; module details need root)
+  Linux    /proc, /sys (dmi, drm EDID, AMD VRAM), lsblk, lspci, nvidia-smi; dmidecode for RAM sticks
+           and serials needs root, so the app can ask for the password with pkexec
 
 scan() returns a plain dict (saved as a .pcscan file):
   {"format": SCAN_FORMAT, "version": 1, "scanned_at": ..., "computer": {...}, "parts": [...], "warnings": [...]}
@@ -16,10 +17,12 @@ parsers can be tested with sample output on any OS.
 """
 
 import base64
+import glob
 import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -602,20 +605,73 @@ def _read(path):
         return ""
 
 
-def collect_linux():
+DMIDECODE_CMD = ["dmidecode", "-t", "1", "-t", "2", "-t", "17"]  # system, board, memory devices
+
+
+def can_elevate():
+    """On a Linux desktop, pkexec can ask for the admin password to read RAM sticks and serial numbers."""
+    return (sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() != 0
+            and bool(shutil.which("pkexec")) and bool(shutil.which("dmidecode"))
+            and bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")))
+
+
+def _lines_ok(cmd, **kw):
+    try:
+        return _run(cmd, timeout=kw.pop("timeout", 30), stdin=subprocess.DEVNULL, **kw)
+    except (ScanError, OSError):
+        return ""
+
+
+def collect_linux(elevate=False):
+    """elevate: if not root, ask for the admin password (pkexec) to run dmidecode. Only dmidecode runs as root."""
     raw = {"cpuinfo": _read("/proc/cpuinfo"), "meminfo": _read("/proc/meminfo"),
            "os_release": _read("/etc/os-release"), "dmi": {}}
     for key in ("board_vendor", "board_name", "board_serial", "board_version", "sys_vendor", "product_name",
                 "product_serial", "bios_version"):
         raw["dmi"][key] = _read(f"/sys/class/dmi/id/{key}").strip()
-    for name, cmd in (("lsblk", ["lsblk", "-J", "-b", "-d", "-o", "NAME,MODEL,SERIAL,SIZE,ROTA,TRAN,TYPE,VENDOR,REV"]),
-                      ("lspci", ["lspci", "-mm", "-nn"]),
-                      ("dmidecode", ["dmidecode", "-t", "memory"])):
-        try:
-            raw[name] = _run(cmd, timeout=30, stdin=subprocess.DEVNULL)
-        except (ScanError, OSError):
-            raw[name] = ""
+    raw["lsblk"] = _lines_ok(["lsblk", "-J", "-b", "-d", "-o", "NAME,MODEL,SERIAL,SIZE,ROTA,TRAN,TYPE,VENDOR,REV"])
+    raw["lspci"] = _lines_ok(["lspci", "-mm", "-nn"])
+    raw["dmidecode"] = _lines_ok(DMIDECODE_CMD) if shutil.which("dmidecode") else ""
+    if "Memory Device" not in raw["dmidecode"] and elevate and can_elevate():
+        raw["dmidecode"] = _lines_ok(["pkexec", *[shutil.which("dmidecode"), *DMIDECODE_CMD[1:]]], timeout=180)
+    if shutil.which("nvidia-smi"):
+        raw["nvidia_smi"] = _lines_ok(["nvidia-smi", "--query-gpu=name,memory.total,serial,pci.bus_id",
+                                       "--format=csv,noheader"])
+    raw["amd_vram"], raw["edid"] = {}, []
+    for card in sorted(glob.glob("/sys/class/drm/card*")):
+        vram = _read(f"{card}/device/mem_info_vram_total").strip()
+        if vram.isdigit() and "-" not in os.path.basename(card):
+            raw["amd_vram"][os.path.basename(os.path.realpath(f"{card}/device"))] = int(vram)
+        if "-" in os.path.basename(card) and _read(f"{card}/status").strip() == "connected":
+            try:
+                with open(f"{card}/edid", "rb") as f:
+                    edid = f.read()
+            except OSError:
+                continue
+            if edid:  # connector name (card1-DP-2) and the monitor's EDID block, as hex
+                raw["edid"].append([os.path.basename(card).split("-", 1)[1], edid.hex()])
     return raw
+
+
+def parse_edid(data):
+    """A monitor's EDID (bytes): maker code, name and serial. None if it isn't EDID."""
+    if len(data) < 128 or data[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
+        return None
+    maker = (data[8] << 8) | data[9]
+    code = "".join(chr(((maker >> shift) & 0x1F) + 64) for shift in (10, 5, 0))
+    name = serial = ""
+    for i in range(54, 126, 18):  # the four display descriptors
+        d = data[i:i + 18]
+        if d[:3] == b"\0\0\0":
+            text = d[5:18].split(b"\n")[0].decode("ascii", "replace").strip()
+            if d[3] == 0xFC:
+                name = text
+            elif d[3] == 0xFF:
+                serial = text
+    number = int.from_bytes(data[12:16], "little")
+    if not serial and number not in (0, 0x01010101, 0xFFFFFFFF):
+        serial = str(number)
+    return {"code": code, "name": name, "serial": serial, "year": data[17] + 1990 if 0 < data[17] < 255 else ""}
 
 
 # Unraid's array/pool slots, from /var/local/emhttp/disks.ini: device name (sdb, nvme0n1) -> (slot, type)
@@ -696,7 +752,7 @@ def parse_server_cards(lspci):
 
 def parse_linux(raw):
     parts, warnings = [], []
-    dmi = raw.get("dmi", {})
+    dmi = dict(raw.get("dmi") or {})
     pretty = re.search(r'^PRETTY_NAME="?([^"\n]+)', raw.get("os_release", ""), re.M)
     unraid = re.search(r'version="?([^"\n]+)', raw.get("unraid_version", ""))
     computer = {"os": f"Unraid {unraid.group(1)}" if unraid else pretty.group(1) if pretty else "Linux",
@@ -714,6 +770,15 @@ def parse_linux(raw):
         parts.append(part("CPU", clean_cpu_name(info["model name"]), info.get("vendor_id", ""),
                           fields={"cores": int(cores) if cores else None, "threads": len(threads)},
                           source="/proc/cpuinfo"))
+
+    for block in raw.get("dmidecode", "").split("\n\n"):  # serials that /sys only shows to root
+        serial = re.search(r"^\s*Serial Number:\s*(.+)$", block, re.M)
+        if not serial:
+            continue
+        if "Base Board Information" in block and not clean_serial(dmi.get("board_serial")):
+            dmi["board_serial"] = serial.group(1).strip()
+        elif "System Information" in block and not computer["serial"]:
+            computer["serial"] = clean_serial(serial.group(1))
 
     if clean(dmi.get("board_name")):
         board_name, board_code = split_board_code(dmi["board_name"])
@@ -749,6 +814,7 @@ def parse_linux(raw):
                               source="/proc/meminfo"))
             warnings.append("Only total memory could be read: each RAM stick's details need root (sudo).")
 
+    amd_vram = {slot.split(":", 1)[-1].rsplit(".", 1)[0]: size for slot, size in (raw.get("amd_vram") or {}).items()}
     nvidia = {}  # PCI slot ("01:00") -> (name, VRAM, serial), from nvidia-smi
     for line in raw.get("nvidia_smi", "").splitlines():
         cols = [c.strip() for c in line.split(",")]
@@ -773,7 +839,10 @@ def parse_linux(raw):
             sub = re.search(r"\[([0-9a-f]{4})\]$", fields[4 if len(fields) > 5 else 3])
             card = PCI_VENDORS.get(sub.group(1).upper(), "") if sub else ""
         integrated = brand == "Intel" or is_integrated_gpu(chip)
-        smi = nvidia.get(line.split(" ", 1)[0].lower().rsplit(".", 1)[0])
+        slot = line.split(" ", 1)[0].lower().rsplit(".", 1)[0]
+        smi = nvidia.get(slot)
+        if not smi and slot in amd_vram and not integrated:
+            smi = (chip, memory_size(amd_vram[slot]), "")
         if re.search(r"ASPEED|Matrox|G200", f"{fields[1]} {chip}", re.I):
             continue  # server board's remote-management (IPMI) display chip
         gpu = part("GPU", smi[0] if smi else chip, brand if integrated else card or brand,
@@ -781,7 +850,7 @@ def parse_linux(raw):
                        "chipset": smi[0] if smi else chip, "gpu_form_factor": "Integrated" if integrated else "PCIe",
                        **({"vram": smi[1]} if smi and smi[1] else {})},
                    other=[("Note", "Built into the CPU. Skip it unless you track it separately." if integrated else "")],
-                   source="nvidia-smi" if smi else "lspci")
+                   source="nvidia-smi" if slot in nvidia else "lspci")
         parts.append(gpu)
 
     try:
@@ -813,6 +882,16 @@ def parse_linux(raw):
         parts.append(drive)
 
     parts += parse_server_cards(raw.get("lspci"))
+
+    for connector, hexdata in raw.get("edid") or []:
+        try:
+            info = parse_edid(bytes.fromhex(hexdata))
+        except ValueError:
+            info = None
+        if not info or not info["name"]:
+            continue  # built-in laptop screens usually have no name
+        parts.append(part("Monitor", info["name"], MONITOR_VENDORS.get(info["code"], info["code"]), serial=info["serial"],
+                          other=[("Connected to", connector), ("Made in", info["year"])], source="EDID"))
     return computer, parts, warnings
 
 
@@ -848,8 +927,9 @@ def scan_from_raw(text, received_at=""):
 
 # --------------------------------------------------------------------------- public
 
-def scan():
-    """Scan this computer. Raises ScanError if nothing at all could be read."""
+def scan(elevate=False):
+    """Scan this computer. Raises ScanError if nothing at all could be read.
+    elevate: on Linux, ask for the admin password (pkexec) to read RAM sticks and serial numbers."""
     system = platform.system()
     warnings = []
     if system == "Windows":
@@ -857,7 +937,7 @@ def scan():
     elif system == "Darwin":
         computer, parts = parse_macos(collect_macos())
     elif system == "Linux":
-        computer, parts, warnings = parse_linux(collect_linux())
+        computer, parts, warnings = parse_linux(collect_linux(elevate))
     else:
         raise ScanError(f"Scanning isn't supported on {system}.")
     if not parts:

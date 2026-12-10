@@ -1,11 +1,11 @@
-# Tests, then builds the Windows exe and the macOS app on GitHub's machines.
+# Tests, then builds the Windows exe, the macOS app and the Linux program (x86_64 and ARM64) on GitHub's machines.
 # Runs on every push (or Actions -> "Build apps" -> Run workflow); download the apps from the run's "Artifacts".
 #
 # To publish a new version (the apps' "Check for Updates" picks it up):
 #   1. set APP_VERSION in pc_inventory.py, e.g. "1.2.0", and commit
 #   2. git tag v1.2.0 && git push origin main v1.2.0
 #      (or on GitHub: Releases -> Draft a new release -> new tag v1.2.0 on main -> Publish)
-# The tag run attaches both apps to the GitHub Release (creating it if needed).
+# The tag run attaches all the apps to the GitHub Release (creating it if needed).
 name: Build apps
 
 on:
@@ -75,8 +75,35 @@ jobs:
           name: PC-Parts-Inventory-macOS
           path: dist/PC-Parts-Inventory-macOS.zip
 
+  linux:
+    needs: test
+    strategy:
+      matrix:
+        # Built on the oldest supported Ubuntu, so the program runs on its glibc (2.35) and anything newer.
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: sudo apt-get update -q && sudo apt-get install -y -q xvfb
+      - run: bash build_linux.sh
+      - name: Smoke test the built program
+        run: |
+          export HOME="$(mktemp -d)"
+          dist/PC-Parts-Inventory --scan "$HOME/test.pcscan"
+          python -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['parts'], d; print(len(d['parts']), 'parts')" "$HOME/test.pcscan"
+          status=0; timeout 15 xvfb-run -a dist/PC-Parts-Inventory || status=$?
+          test "$status" = 124 || { echo "The app quit early (status $status)"; exit 1; }
+          test -f "$HOME/.local/share/pc-parts-inventory/inventory.db"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: PC-Parts-Inventory-Linux-${{ matrix.runner == 'ubuntu-22.04-arm' && 'arm64' || 'x86_64' }}
+          path: dist/PC-Parts-Inventory-Linux-*.tar.gz
+
   release:
-    needs: [windows, macos]
+    needs: [windows, macos, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -91,7 +118,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         # Works whether the tag was pushed with git or created on GitHub's "Draft a new release" page.
         run: |
-          files="dist/PC-Parts-Inventory.exe dist/PC-Parts-Inventory-macOS.zip"
+          files="dist/PC-Parts-Inventory.exe dist/PC-Parts-Inventory-macOS.zip dist/PC-Parts-Inventory-Linux-x86_64.tar.gz dist/PC-Parts-Inventory-Linux-arm64.tar.gz"
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" $files --repo "$GITHUB_REPOSITORY" --clobber
           else

@@ -1,6 +1,6 @@
 # PC Parts Inventory
 
-A desktop app for keeping track of your PC hardware and the builds it goes into. It runs on Windows and macOS.
+A desktop app for keeping track of your PC hardware and the builds it goes into. It runs on Windows, macOS and Linux.
 
 - Track every part: category, brand, model, serial number, condition, status, location, price and warranty.
 - Group parts into **builds**. Each build page shows every part in it, the total cost, and which core parts are missing.
@@ -27,13 +27,33 @@ Every push also runs **Actions → Build apps**, and you can download test build
 - `PC-Parts-Inventory-Windows`: a single portable `.exe`. It keeps `inventory.db` next to the exe.
 - `PC-Parts-Inventory-macOS`: a zipped `.app`. Data goes in `~/Library/Application Support/PC Parts Inventory`.
   The app isn't signed, so the first time you open it, right-click it and choose **Open**.
+- `PC-Parts-Inventory-Linux-x86_64` / `-arm64`: a `.tar.gz` holding one program file. Data goes in `~/.local/share/pc-parts-inventory`.
+
+### Linux
+
+Download `PC-Parts-Inventory-Linux-x86_64.tar.gz` (or `-arm64` for ARM machines such as a Raspberry Pi 5), then:
+
+```bash
+mkdir -p ~/.local/bin
+tar -xzf PC-Parts-Inventory-Linux-x86_64.tar.gz -C ~/.local/bin
+~/.local/bin/PC-Parts-Inventory
+```
+
+In the app, **Help → Add to Applications Menu** puts it in your desktop's app launcher with its icon. It runs on
+Ubuntu 22.04, Debian 12, Fedora 36 and newer (anything with glibc 2.35+), on X11 or Wayland. The app updates itself
+in place, so keep it somewhere you can write to, such as `~/.local/bin`.
+
+**Scan This PC** on Linux asks for your password (the system's own prompt) so it can read each RAM stick and the
+board's serial number. Only `dmidecode` runs with admin rights. Cancel the prompt to scan without them.
+Light/dark mode follows GNOME, KDE and most GTK desktops.
 
 You can also run it from source: `pip install sv-ttk` (optional, for the Windows 11 look), then `python pc_inventory.py`.
+On Linux, install Tk first (`sudo apt install python3-tk`, `sudo dnf install python3-tkinter`).
 
 ## Scanning a PC
 
 **Parts → Scan This PC…** (or the **Scan This PC** button) reads this computer's hardware with tools the
-operating system already has: PowerShell on Windows, `system_profiler` on macOS. Nothing extra to install.
+operating system already has: PowerShell on Windows, `system_profiler` on macOS, `/sys`, `lsblk` and `lspci` on Linux. Nothing extra to install.
 
 It finds the CPU (cores, threads, clock, socket), motherboard (model, chipset, serial), each RAM stick
 (identical sticks are grouped, with one serial per stick), graphics cards (VRAM, card maker), drives
@@ -57,7 +77,7 @@ PC-Parts-Inventory.exe --scan "my-pc.pcscan"
 That writes the scan and quits without touching any database. Back on your own computer, **File → Open Scan File…**
 opens the same review window. `python pc_scan.py my-pc.pcscan` does the same from source.
 
-On Linux (from source), RAM stick details need root. Without it you get the total memory only.
+On Linux, RAM stick details need admin rights: the app asks for your password. Without it you get the total memory only.
 
 ## Scanning an Unraid server
 
@@ -174,7 +194,7 @@ To update automatically, install the **Auto Update Applications** plugin from Co
 1. Set `APP_VERSION` in `pc_inventory.py`, for example `"1.2.0"`, and commit.
 2. Run `git tag v1.2.0 && git push origin main v1.2.0`. Or, on GitHub, go to **Releases → Draft a new release**, type `v1.2.0` as a new tag on `main`, and click **Publish release**.
 
-The tag's **Build apps** run tests and builds both apps, then creates a GitHub Release with `PC-Parts-Inventory.exe` and `PC-Parts-Inventory-macOS.zip` attached. Every copy of the app offers the update the next time it checks.
+The tag's **Build apps** run tests and builds every app, then creates a GitHub Release with `PC-Parts-Inventory.exe`, `PC-Parts-Inventory-macOS.zip` and the two Linux `.tar.gz` files attached. Every copy of the app offers the update the next time it checks.
 
 ## Development
 

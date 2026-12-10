@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import sqlite3
 import sys
 import threading
@@ -29,6 +30,15 @@ import pc_scan
 
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
+IS_LINUX = sys.platform.startswith("linux")
+
+if IS_LINUX and getattr(sys, "frozen", False):
+    # The packaged app points LD_LIBRARY_PATH at its own bundled libraries. Undo that for the system tools it
+    # starts (lsblk, lspci, pkexec, gsettings, the web browser), which need the system's libraries.
+    if "LD_LIBRARY_PATH_ORIG" in os.environ:
+        os.environ["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH_ORIG"]
+    else:
+        os.environ.pop("LD_LIBRARY_PATH", None)
 
 APP_VERSION = "1.4.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
 UPDATE_REPO = "kos188/pc-parts-inventory"
@@ -38,13 +48,19 @@ def _data_dir():
     """Where inventory.db lives.
 
     - Running as a script: next to the script.
-    - Packaged Windows/Linux exe: next to the exe (portable - carry it on a USB stick).
+    - Packaged Windows exe: next to the exe (portable - carry it on a USB stick).
     - Packaged macOS .app: ~/Library/Application Support (app bundles aren't writable).
+    - Packaged Linux app: ~/.local/share/pc-parts-inventory (or $XDG_DATA_HOME), so the program itself
+      can live anywhere, ~/.local/bin included.
     """
     if not getattr(sys, "frozen", False):
         return Path(__file__).resolve().parent
     if IS_MAC:
         d = Path.home() / "Library" / "Application Support" / "PC Parts Inventory"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    if IS_LINUX:
+        d = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "pc-parts-inventory"
         d.mkdir(parents=True, exist_ok=True)
         return d
     return Path(sys.executable).resolve().parent
@@ -1237,6 +1253,8 @@ def check_for_update():
         want = lambda n: n.lower().endswith(".exe")
     elif IS_MAC:
         want = lambda n: "macos" in n.lower() and n.lower().endswith(".zip")
+    elif IS_LINUX:
+        want = lambda n: f"linux-{linux_arch()}" in n.lower() and n.lower().endswith(".tar.gz")
     else:
         want = lambda n: False
     asset = next((a for a in rel.get("assets") or [] if want(a.get("name", ""))), None)
@@ -1245,16 +1263,23 @@ def check_for_update():
             "url": asset and asset.get("browser_download_url"), "size": asset and asset.get("size")}
 
 
+def linux_arch():
+    """The name used in the Linux download: x86_64 or arm64."""
+    import platform
+    machine = platform.machine().lower()
+    return {"amd64": "x86_64", "aarch64": "arm64"}.get(machine, machine)
+
+
 def can_self_update():
     """Only the packaged app can replace itself; running from source, use git pull instead."""
-    return bool(getattr(sys, "frozen", False)) and (IS_WIN or IS_MAC)
+    return bool(getattr(sys, "frozen", False)) and (IS_WIN or IS_MAC or IS_LINUX)
 
 
 def download_update(info, progress=None):
     """Download the new build next to the app. Returns the path of the downloaded file."""
     import tempfile
     target_dir = Path(sys.executable).resolve().parent if IS_WIN else Path(tempfile.mkdtemp(prefix="pcpi-update-"))
-    dest = target_dir / ("PC-Parts-Inventory.update" if IS_WIN else "update.zip")
+    dest = target_dir / ("PC-Parts-Inventory.update" if IS_WIN else "update.tar.gz" if IS_LINUX else "update.zip")
     try:
         with _http_get(info["url"], timeout=30) as r, open(dest, "wb") as f:
             total = int(r.headers.get("Content-Length") or info.get("size") or 0)
@@ -1323,8 +1348,33 @@ def install_update(downloaded):
             f"open {q(app)}\n"
             f"rm -rf {q(downloaded.parent)}\n")
         subprocess.Popen(["/bin/sh", str(script)], start_new_session=True, close_fds=True)
+    elif IS_LINUX:
+        import tarfile
+        exe = Path(sys.executable).resolve()
+        if not os.access(exe.parent, os.W_OK):
+            raise UpdateError(f"Can't write to {exe.parent}. Update by downloading the new version instead.")
+        new = exe.with_name(f".{exe.name}.new")
+        try:
+            with tarfile.open(downloaded) as tar:
+                member = next((m for m in tar.getmembers() if m.isfile()
+                               and Path(m.name).name == "PC-Parts-Inventory"), None)
+                if member is None:
+                    raise UpdateError("The download didn't contain the app.")
+                with tar.extractfile(member) as src, open(new, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            new.chmod(0o755)
+            os.replace(new, exe)  # safe while running: this process keeps the old file open until it quits
+        except (OSError, tarfile.TarError) as e:
+            new.unlink(missing_ok=True)
+            raise UpdateError(f"Couldn't install the update ({e}).") from e
+        finally:
+            shutil.rmtree(downloaded.parent, ignore_errors=True)
+        q = lambda p: "'" + str(p).replace("'", "'\\''") + "'"
+        subprocess.Popen(["/bin/sh", "-c", f"while kill -0 {pid} 2>/dev/null; do sleep 0.5; done; exec {q(exe)}"],
+                         start_new_session=True, close_fds=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
-        raise UpdateError("Automatic updates only work in the packaged Windows and macOS apps.")
+        raise UpdateError("Automatic updates only work in the packaged apps.")
 
 
 # --------------------------------------------------------------------------- themes
@@ -1364,9 +1414,31 @@ def system_prefers_dark(root=None):
             out = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
                                  capture_output=True, text=True, timeout=3).stdout
             return "dark" in out.lower()
+        if IS_LINUX:
+            return linux_prefers_dark()
     except Exception:  # can't tell: assume light
         pass
     return False
+
+
+def linux_prefers_dark():
+    """GNOME and most GTK desktops: gsettings. KDE Plasma: the colour scheme's name in kdeglobals."""
+    import subprocess
+    if shutil.which("gsettings"):
+        def gsetting(key):
+            return subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", key],
+                                  capture_output=True, text=True, timeout=3).stdout.strip().lower()
+        scheme = gsetting("color-scheme")
+        if "dark" in scheme:
+            return True
+        if "light" not in scheme and "dark" in gsetting("gtk-theme"):  # older or non-GNOME GTK desktops
+            return True
+    kde = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "kdeglobals"
+    try:
+        m = re.search(r"^ColorScheme=(.*)$", kde.read_text(errors="replace"), re.M)
+        return bool(m and "dark" in m.group(1).lower())
+    except OSError:
+        return False
 
 
 def style_titlebar(win):
@@ -1412,6 +1484,60 @@ def set_app_icon(root):
     if images:
         root.iconphoto(True, *images)
         root._app_icons = images  # keep a reference, or Tk drops the images
+
+
+# ---- Linux: an entry in the desktop's applications menu
+LINUX_WM_CLASS = "pc-parts-inventory"  # the windows' WM_CLASS, so the menu entry and the taskbar match up
+LINUX_DESKTOP_FILE = "pc-parts-inventory.desktop"
+
+
+def _xdg_data_home():
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+
+
+def linux_launch_command():
+    """How the menu entry starts the app: the packaged binary, or Python running this script."""
+    if getattr(sys, "frozen", False):
+        return [str(Path(sys.executable).resolve())]
+    return [str(Path(sys.executable).resolve()), str(Path(__file__).resolve())]
+
+
+def linux_desktop_entry():
+    def quote(arg):  # the .desktop Exec quoting rules
+        return '"' + re.sub(r'([\\"`$])', r"\\\1", arg).replace("%", "%%") + '"'
+    return ("[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=PC Parts Inventory\n"
+            "Comment=Keep track of your PC parts and builds\n"
+            f"Exec={' '.join(quote(a) for a in linux_launch_command())}\n"
+            "Icon=pc-parts-inventory\n"
+            "Terminal=false\n"
+            "Categories=Utility;\n"
+            f"StartupWMClass={LINUX_WM_CLASS}\n")
+
+
+def install_linux_menu_entry():
+    """Add (or update) the app in the applications menu, for this user only. Returns the .desktop path."""
+    data = _xdg_data_home()
+    icon_dir = data / "icons" / "hicolor" / "256x256" / "apps"
+    apps = data / "applications"
+    icon_dir.mkdir(parents=True, exist_ok=True)
+    apps.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(resource_path("icons/icon-256.png"), icon_dir / "pc-parts-inventory.png")
+    path = apps / LINUX_DESKTOP_FILE
+    path.write_text(linux_desktop_entry(), encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def refresh_linux_menu_entry():
+    """If the app was added to the menu and has since moved, point the menu entry at where it is now."""
+    path = _xdg_data_home() / "applications" / LINUX_DESKTOP_FILE
+    try:
+        if path.exists() and path.read_text(encoding="utf-8") != linux_desktop_entry():
+            install_linux_menu_entry()
+    except OSError:
+        pass
 
 
 def style_text(widget):
@@ -3215,7 +3341,7 @@ class BuildFileViewer(tk.Toplevel):
 
 class App(tk.Tk):
     def __init__(self, db):
-        super().__init__()
+        super().__init__(**({"className": LINUX_WM_CLASS} if IS_LINUX else {}))
         self.db = db
         self.title("PC Parts Inventory")
         set_app_icon(self)
@@ -3319,6 +3445,8 @@ class App(tk.Tk):
         m = tk.Menu(menubar, tearoff=0)
         m.add_command(label="How to Use…", command=self.show_help)
         m.add_command(label="Copy Specs Bookmark…", command=lambda: BookmarkletDialog(self))
+        if IS_LINUX:
+            m.add_command(label="Add to Applications Menu", command=self.add_to_menu)
         m.add_separator()
         m.add_command(label="Check for Updates…", command=lambda: self.check_updates(manual=True))
         self.auto_update_var = tk.BooleanVar(value=self.db.setting("update_check", "1") == "1")
@@ -3752,7 +3880,11 @@ class App(tk.Tk):
         style_titlebar(win)
         frame = ttk.Frame(win, padding=24)
         frame.pack()
-        ttk.Label(frame, text="Reading this PC's hardware…\nThis can take up to a minute.", justify="center").pack()
+        text = "Reading this PC's hardware…\nThis can take up to a minute."
+        if pc_scan.can_elevate():
+            text += ("\n\nTo read each RAM stick and the serial numbers, Linux asks for\n"
+                     "your password. Cancel it to scan without them.")
+        ttk.Label(frame, text=text, justify="center").pack()
         bar = ttk.Progressbar(frame, mode="indeterminate", length=280)
         bar.pack(pady=(14, 0))
         bar.start(12)
@@ -3762,7 +3894,7 @@ class App(tk.Tk):
 
         def work():
             try:
-                results.put(("ok", pc_scan.scan()))
+                results.put(("ok", pc_scan.scan(elevate=True)))
             except Exception as e:  # a scan problem must never take the app down
                 results.put(("error", e))
         threading.Thread(target=work, daemon=True).start()
@@ -3962,6 +4094,16 @@ class App(tk.Tk):
         elif manual or value["version"] != self.db.setting("update_skip"):
             UpdateDialog(self, value)
 
+    def add_to_menu(self):
+        try:
+            path = install_linux_menu_entry()
+        except OSError as e:
+            return messagebox.showerror("Add to Applications Menu", f"Couldn't add it:\n{e}", parent=self)
+        moved = "" if getattr(sys, "frozen", False) else "\n\nIt runs this copy of pc_inventory.py, so don't move it."
+        messagebox.showinfo("Add to Applications Menu",
+                            "PC Parts Inventory is now in your applications menu (it may take a moment to show up)."
+                            f"{moved}\n\nMenu entry: {path}", parent=self)
+
     def quit_for_update(self):
         self.destroy()
 
@@ -4030,4 +4172,6 @@ if __name__ == "__main__":
         out = sys.argv[2] if len(sys.argv) > 2 else f"{pc_scan.platform.node() or 'pc'} {date.today()}.pcscan"
         pc_scan.write_scan_file(pc_scan.scan(), out)
         sys.exit(0)
+    if IS_LINUX and getattr(sys, "frozen", False):
+        refresh_linux_menu_entry()
     App(Inventory()).mainloop()
