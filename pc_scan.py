@@ -618,11 +618,89 @@ def collect_linux():
     return raw
 
 
+# Unraid's array/pool slots, from /var/local/emhttp/disks.ini: device name (sdb, nvme0n1) -> (slot, type)
+def unraid_slots(text):
+    slots, current = {}, {}
+    for line in (text or "").splitlines() + ["[end]"]:
+        line = line.strip()
+        if line.startswith("["):
+            if current.get("device") and current.get("name"):
+                slots[current["device"]] = (current["name"], current.get("type", ""))
+            current = {}
+            continue
+        key, eq, value = line.partition("=")
+        if eq:
+            current[key.strip()] = value.strip().strip('"')
+    return slots
+
+
+def unraid_slot_label(name, kind):
+    """'parity' -> 'Parity', 'disk3' -> 'Array disk 3', 'cache' -> 'Cache pool', 'flash' -> 'Boot flash'."""
+    m = re.fullmatch(r"(parity|disk)(\d*)", name)
+    if m:
+        return ("Parity" if m.group(1) == "parity" else "Array disk") + (f" {m.group(2)}" if m.group(2) else "")
+    if name == "flash" or kind.lower() == "flash":
+        return "Boot flash"
+    return f"{name[:1].upper()}{name[1:]} pool"  # cache, cache2, nvme_pool...
+
+
+def disk_of_partition(dev):
+    """/dev/sda1 -> sda, /dev/nvme0n1p1 -> nvme0n1."""
+    dev = (dev or "").strip().split("/")[-1].split("[")[0]
+    m = re.fullmatch(r"(nvme\d+n\d+|mmcblk\d+)(p\d+)?", dev)
+    return m.group(1) if m else re.sub(r"\d+$", "", dev)
+
+
+# Add-in cards worth tracking on a server: HBAs / RAID cards and fast network cards.
+SERVER_CARD_CLASS = re.compile(r"Serial Attached SCSI|RAID bus|SCSI storage|Fibre Channel|Ethernet controller|"
+                               r"Network controller|Infiniband", re.I)
+FAST_NIC = re.compile(r"10-?Gig|10GbE|10GBASE|[2-9]5G|40G|100G|ConnectX|\bX5[1-5]0|\bXL?710|\bX722|\bE810|"
+                      r"\b8259[89]|AQC1\d\d|AQtion|Solarflare|SFC9|Chelsio|BCM578[0-9]0|QL4\d|NetXtreme-E|\bT[456]\d{2}", re.I)
+NIC_VENDORS = {"15B3": "Mellanox", "1924": "Solarflare", "1425": "Chelsio", "1D6A": "Aquantia", "8086": "Intel",
+               "14E4": "Broadcom", "1077": "QLogic", "10EC": "Realtek", "1000": "Broadcom / LSI", "9005": "Adaptec",
+               "103C": "HP", "1028": "Dell", "15D9": "Supermicro", "1590": "HPE"}
+
+
+def parse_server_cards(lspci):
+    cards, seen = [], set()
+    for line in (lspci or "").splitlines():
+        slot = line.split(" ", 1)[0]
+        fields = re.findall(r'"([^"]*)"', line)
+        if len(fields) < 3 or not SERVER_CARD_CLASS.search(fields[0]):
+            continue
+        is_nic = re.search(r"Ethernet|Network|Infiniband", fields[0], re.I)
+        chip_id = re.search(r"\[([0-9a-f]{4})\]$", fields[1])
+        chip_vendor = chip_id.group(1).upper() if chip_id else ""
+        name = re.sub(r"\s*\[[0-9a-f]{4}\]$", "", fields[2])
+        vendor_name = re.sub(r"\s*\[[0-9a-f]{4}\]$", "", fields[1])
+        if is_nic and not FAST_NIC.search(f"{vendor_name} {name}") and chip_vendor not in ("15B3", "1924", "1425"):
+            continue  # ordinary 1/2.5 GbE: part of the motherboard
+        if not is_nic and chip_vendor in ("1AF4", "15AD", "80EE", "1234"):
+            continue  # virtual controllers
+        key = (slot.rsplit(".", 1)[0], name)  # a dual-port card shows up once per port
+        if key in seen:
+            continue
+        seen.add(key)
+        sub = re.search(r"\[([0-9a-f]{4})\]$", fields[4 if len(fields) > 5 else 3]) if len(fields) >= 5 else None
+        maker = NIC_VENDORS.get(sub.group(1).upper(), "") if sub else ""
+        brand = NIC_VENDORS.get(chip_vendor) or vendor(vendor_name) or vendor_name
+        # The card's own name when lspci knows it ('9207-8i SAS2.1 HBA'), else the chip's.
+        card = re.sub(r"\s*\[[0-9a-f]{4}\]$", "", fields[5 if len(fields) > 5 else 4]) if len(fields) >= 5 else ""
+        if not card or re.fullmatch(r"Device|Subsystem", card, re.I) or card == name:
+            card = name
+        kind = "Network card" if is_nic else "Storage controller (HBA / RAID)"
+        cards.append(part("Other", card, maker or brand, other=[("Type", kind), ("Chip", f"{brand} {name}"),
+                                                              ("PCI slot", slot)], source="lspci"))
+    return cards
+
+
 def parse_linux(raw):
     parts, warnings = [], []
     dmi = raw.get("dmi", {})
     pretty = re.search(r'^PRETTY_NAME="?([^"\n]+)', raw.get("os_release", ""), re.M)
-    computer = {"os": pretty.group(1) if pretty else "Linux", "maker": vendor(dmi.get("sys_vendor")),
+    unraid = re.search(r'version="?([^"\n]+)', raw.get("unraid_version", ""))
+    computer = {"os": f"Unraid {unraid.group(1)}" if unraid else pretty.group(1) if pretty else "Linux",
+                "maker": vendor(dmi.get("sys_vendor")),
                 "model": clean(dmi.get("product_name")), "serial": clean_serial(dmi.get("product_serial"))}
 
     cpus = {}
@@ -671,6 +749,14 @@ def parse_linux(raw):
                               source="/proc/meminfo"))
             warnings.append("Only total memory could be read: each RAM stick's details need root (sudo).")
 
+    nvidia = {}  # PCI slot ("01:00") -> (name, VRAM, serial), from nvidia-smi
+    for line in raw.get("nvidia_smi", "").splitlines():
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) >= 4:
+            mib = num(cols[1].split(" ")[0])
+            vram = f"{round(mib / 1024)} GB" if mib else ""
+            serial = cols[2] if re.fullmatch(r"\d{6,}", cols[2]) else ""
+            nvidia[cols[3].lower().split(":", 1)[-1].rsplit(".", 1)[0]] = (cols[0], vram, serial)
     for line in raw.get("lspci", "").splitlines():
         fields = re.findall(r'"([^"]*)"', line)
         if len(fields) < 3 or not re.search(r"VGA|3D controller|Display controller", fields[0]):
@@ -687,15 +773,23 @@ def parse_linux(raw):
             sub = re.search(r"\[([0-9a-f]{4})\]$", fields[4 if len(fields) > 5 else 3])
             card = PCI_VENDORS.get(sub.group(1).upper(), "") if sub else ""
         integrated = brand == "Intel" or is_integrated_gpu(chip)
-        parts.append(part("GPU", chip, brand if integrated else card or brand, fields={
-            "chipset": chip, "gpu_form_factor": "Integrated" if integrated else "PCIe"},
-            other=[("Note", "Built into the CPU. Skip it unless you track it separately." if integrated else "")],
-            source="lspci"))
+        smi = nvidia.get(line.split(" ", 1)[0].lower().rsplit(".", 1)[0])
+        if re.search(r"ASPEED|Matrox|G200", f"{fields[1]} {chip}", re.I):
+            continue  # server board's remote-management (IPMI) display chip
+        gpu = part("GPU", smi[0] if smi else chip, brand if integrated else card or brand,
+                   serial=smi[2] if smi else "", fields={
+                       "chipset": smi[0] if smi else chip, "gpu_form_factor": "Integrated" if integrated else "PCIe",
+                       **({"vram": smi[1]} if smi and smi[1] else {})},
+                   other=[("Note", "Built into the CPU. Skip it unless you track it separately." if integrated else "")],
+                   source="nvidia-smi" if smi else "lspci")
+        parts.append(gpu)
 
     try:
         devices = json.loads(raw.get("lsblk") or "{}").get("blockdevices", [])
     except ValueError:
         devices = []
+    slots = unraid_slots(raw.get("disks_ini"))
+    boot = disk_of_partition(raw.get("boot", "").strip().splitlines()[0]) if raw.get("boot", "").strip() else ""
     for d in devices:
         if d.get("type") != "disk" or re.match(r"(loop|ram|zram|sr|fd|nbd|md|dm-)", d.get("name", "")):
             continue
@@ -707,8 +801,49 @@ def parse_linux(raw):
         bus = {"nvme": "NVMe", "sata": "SATA", "usb": "USB", "ata": "SATA", "sas": "SAS"}.get(tran, tran.upper())
         rota = d.get("rota")
         media = "hdd" if rota in (True, "1", 1) else "ssd" if rota in (False, "0", 0) else ""
-        parts.append(storage_part(model, d.get("serial"), d.get("size"), bus, media, d.get("rev"), "lsblk"))
+        drive = storage_part(model, d.get("serial"), d.get("size"), bus, media, d.get("rev"), "lsblk")
+        if not drive["manufacturer"] and clean(d.get("vendor")) and clean(d.get("vendor")) != model:
+            drive["manufacturer"] = vendor(d.get("vendor"))  # USB sticks: vendor 'SanDisk', model 'Cruzer Fit'
+        name = d.get("name", "")
+        if name in slots and name != boot:
+            drive["other"].insert(0, ["Unraid slot", unraid_slot_label(*slots[name])])
+        if name == boot:
+            drive["other"].insert(0, ["Note", "Unraid boot flash drive (holds the license)" if unraid
+                                      else "Boot drive"])
+        parts.append(drive)
+
+    parts += parse_server_cards(raw.get("lspci"))
     return computer, parts, warnings
+
+
+RAW_MAGIC = "#PCSCAN-RAW"
+
+
+def parse_raw_bundle(text):
+    """Split scan_unraid.sh output into the raw dict parse_linux takes."""
+    if not text.lstrip().startswith(RAW_MAGIC):
+        raise ValueError("This isn't output from the PC Parts Inventory scan script.")
+    raw = {"dmi": {}}
+    for chunk in re.split(r"^#PCSCAN-SECTION ", text, flags=re.M)[1:]:
+        name, _, body = chunk.partition("\n")
+        name, body = name.strip(), body.rstrip("\n")
+        if name.startswith("dmi."):
+            raw["dmi"][name[4:]] = body.strip()
+        else:
+            raw[name] = body
+    return raw
+
+
+def scan_from_raw(text, received_at=""):
+    """Turn the scan script's output (from an Unraid server or any Linux box) into a scan dict."""
+    raw = parse_raw_bundle(text)
+    computer, parts, warnings = parse_linux(raw)
+    if not parts:
+        raise ValueError("The scan didn't find any hardware.")
+    computer["hostname"] = raw.get("hostname", "").strip().splitlines()[0] if raw.get("hostname", "").strip() else ""
+    return {"format": SCAN_FORMAT, "version": SCAN_VERSION,
+            "scanned_at": received_at or datetime.now().isoformat(timespec="seconds"),
+            "computer": computer, "parts": parts, "warnings": warnings}
 
 
 # --------------------------------------------------------------------------- public
@@ -735,9 +870,15 @@ def scan():
 
 
 def read_scan_file(path):
-    """Load a .pcscan file. Raises ValueError if it isn't one."""
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
+    """Load a .pcscan file, or the scan script's text output. Raises ValueError if it's neither."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    if text.lstrip().startswith(RAW_MAGIC):
+        return scan_from_raw(text)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise ValueError("This isn't a PC Parts Inventory scan file.") from None
     if not isinstance(data, dict) or data.get("format") != SCAN_FORMAT or not isinstance(data.get("parts"), list):
         raise ValueError("This isn't a PC Parts Inventory scan file.")
     for p in data["parts"]:

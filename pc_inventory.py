@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import sqlite3
 import sys
 import threading
@@ -1037,6 +1038,27 @@ class SyncClient:
         except (urllib.error.URLError, OSError, ValueError) as e:
             reason = getattr(e, "reason", e)
             raise SyncError(f"Can't reach the sync server at {self.url} ({reason})") from e
+
+    # ---- hardware scans sent by scan_unraid.sh (server API 3)
+    def server_api(self):
+        status, info = self.request("GET", "/api/health")
+        if info.get("app") != "pc-parts-inventory-sync":
+            raise SyncError("That address isn't a PC Parts Inventory sync server.")
+        return int(info.get("api") or 1)
+
+    def scans(self):
+        return self.request("GET", "/api/scans")[1].get("scans", [])
+
+    def fetch_scan(self, scan_id):
+        """The scan as a scan dict, ready for review. Raises SyncError or ValueError."""
+        data = self.request("GET", f"/api/scans/{urllib.parse.quote(scan_id)}")[1]
+        return pc_scan.scan_from_raw(data.get("text", ""), data.get("received_at", ""))
+
+    def scan_command(self):
+        """The one line to paste into the server's terminal."""
+        auth = f"-H {shlex.quote('Authorization: Bearer ' + self.token)} " if self.token else ""
+        env = f"PCSYNC_URL={shlex.quote(self.url)}" + (f" PCSYNC_TOKEN={shlex.quote(self.token)}" if self.token else "")
+        return f"curl -fsSL {auth}{shlex.quote(self.url + '/api/scan-script')} | {env} bash"
 
     def check(self):
         """Test the URL and token. Returns how many builds the server has."""
@@ -2863,6 +2885,174 @@ class BookmarkletDialog(Dialog):
         messagebox.showinfo("Copied", "Now paste it as the URL of a new bookmark.", parent=self)
 
 
+class UnraidScanDialog(Dialog):
+    """Scan an Unraid server (or any Linux box): run one command there, the scan comes back through the sync
+    server. Without a sync server: save the script, run it into a file, open the file. result = scan dict."""
+
+    POLL_MS = 3000
+
+    def __init__(self, app):
+        super().__init__(app, "Scan Unraid Server")
+        self.app, self.db = app, app.db
+        self.client = None
+        self.known = None  # scan ids already on the server when the window opened
+        self.work = queue.Queue()
+        self.busy = False
+        body = self.body
+        ttk.Label(body, text="Scan an Unraid server", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        url, token = self.db.setting("sync_url"), self.db.setting("sync_token")
+        if url:
+            self.client = SyncClient(self.db.path, url, token)
+            ttk.Label(body, justify="left", wraplength=660, text=(
+                "1. On the server, open a terminal (in Unraid's web page, the >_ icon at the top right).\n"
+                "2. Paste this command and press Enter. It reads the hardware (nothing is changed) "
+                "and sends the results to your sync server.\n"
+                "3. Keep this window open: the scan opens here for review as soon as it arrives."
+            )).pack(anchor="w", pady=(4, 8))
+            row = ttk.Frame(body)
+            row.pack(fill="x")
+            cmd = make_text(row, height=3, width=70, wrap="word")
+            cmd.insert("1.0", self.client.scan_command())
+            cmd.config(state="disabled")
+            cmd.pack(side="left", fill="x", expand=True)
+            ttk.Button(row, text="Copy", command=self.copy).pack(side="left", padx=(6, 0), anchor="n")
+            self.status = ttk.Label(body, text="Connecting to the sync server…", foreground=C("muted"))
+            self.status.pack(anchor="w", pady=(6, 10))
+            ttk.Label(body, text="Earlier scans on the server:").pack(anchor="w")
+            frame = ttk.Frame(body)
+            frame.pack(fill="both", expand=True, pady=(2, 0))
+            self.tree = ttk.Treeview(frame, columns=("host", "when"), show="headings", height=5, selectmode="browse")
+            self.tree.heading("host", text="Server")
+            self.tree.heading("when", text="Received")
+            self.tree.column("host", width=260)
+            self.tree.column("when", width=260)
+            self.tree.pack(side="left", fill="both", expand=True)
+            self.tree.bind("<Double-1>", lambda e: self.open_selected())
+        else:
+            ttk.Label(body, justify="left", wraplength=660, text=(
+                "Set up the sync server (File → Sync Settings…) and this becomes one command to paste "
+                "into the server's terminal. Without it:\n\n"
+                "1. Click “Save Script…” and save scan_unraid.sh to the flash drive "
+                "(the “flash” share, \\\\tower\\flash, if it's shared).\n"
+                "2. In Unraid's terminal run:   bash /boot/scan_unraid.sh > /boot/pcscan.txt\n"
+                "3. Click “Open Scan File…” and pick pcscan.txt from the flash drive."
+            )).pack(anchor="w", pady=(4, 8))
+        buttons = ttk.Frame(body)
+        buttons.pack(side="bottom", fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="Save Script…", command=self.save_script).pack(side="left")
+        ttk.Button(buttons, text="Open Scan File…", command=self.open_file).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Close", command=self.destroy).pack(side="right")
+        if self.client:
+            ttk.Button(buttons, text="Review Selected", command=self.open_selected).pack(side="right", padx=6)
+            self.refresh()
+            self.after(100, self.poll)
+        self.run()
+
+    # ---- talking to the server (on a thread; results come back through self.work)
+    def refresh(self):
+        if self.busy:
+            return
+        self.busy = True
+
+        def job():
+            try:
+                if self.known is None and self.client.server_api() < 3:
+                    raise SyncError("Your sync server is too old for scans. Update its container "
+                                    "(Unraid: Docker tab → check for updates), then try again.")
+                self.work.put(("list", self.client.scans()))
+            except SyncError as e:
+                self.work.put(("error", str(e)))
+        threading.Thread(target=job, daemon=True).start()
+
+    def fetch(self, scan_id):
+        self.busy = True
+        self.status.config(text="Reading the scan…", foreground="")
+
+        def job():
+            try:
+                self.work.put(("scan", self.client.fetch_scan(scan_id)))
+            except (SyncError, ValueError) as e:
+                self.work.put(("error", f"Couldn't read that scan: {e}"))
+        threading.Thread(target=job, daemon=True).start()
+
+    def poll(self):
+        if not self.winfo_exists():
+            return
+        try:
+            while True:
+                kind, value = self.work.get_nowait()
+                self.busy = False
+                if kind == "error":
+                    self.status.config(text=value, foreground=C("error"))
+                elif kind == "scan":
+                    self.result = value
+                    return self.destroy()
+                else:
+                    self.show_scans(value)
+        except queue.Empty:
+            pass
+        self.after(self.POLL_MS if not self.busy else 200, self.tick)
+
+    def tick(self):
+        if self.winfo_exists():
+            self.refresh()
+            self.poll()
+
+    def show_scans(self, scans):
+        ids = [s["id"] for s in scans]
+        if self.known is not None:
+            new = [i for i in ids if i not in self.known]
+            if new:
+                self.known.update(new)  # once each, even if it can't be read
+                return self.fetch(new[0])
+        self.known = set(ids)
+        self.tree.delete(*self.tree.get_children())
+        for s in scans:
+            when = s.get("received_at", "")
+            try:
+                when = datetime.fromisoformat(when).astimezone().strftime("%Y-%m-%d %H:%M")
+            except ValueError:
+                pass
+            self.tree.insert("", "end", iid=s["id"], values=(s.get("host") or "(unknown)", when))
+        self.status.config(text="Waiting for the scan… (run the command above on the server)", foreground=C("muted"))
+
+    # ---- buttons
+    def copy(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.client.scan_command())
+        self.status.config(text="Copied. Paste it into the server's terminal.", foreground="")
+
+    def open_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            return messagebox.showinfo("Review scan", "Select a scan in the list first.", parent=self)
+        self.fetch(sel[0])
+
+    def save_script(self):
+        path = filedialog.asksaveasfilename(parent=self, initialfile="scan_unraid.sh", defaultextension=".sh",
+                                            filetypes=[("Shell script", "*.sh"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            script = resource_path("server/scan_unraid.sh").read_text(encoding="utf-8")
+            with open(path, "w", encoding="utf-8", newline="\n") as f:  # bash chokes on Windows line endings
+                f.write(script)
+        except OSError as e:
+            return messagebox.showerror("Couldn't save the script", str(e), parent=self)
+        messagebox.showinfo("Saved", f"Saved to\n{path}", parent=self)
+
+    def open_file(self):
+        path = filedialog.askopenfilename(parent=self, filetypes=[
+            ("Scan files", "*.pcscan *.txt"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            self.result = pc_scan.read_scan_file(path)
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            return messagebox.showerror("Can't open scan", str(e), parent=self)
+        self.destroy()
+
+
 # --------------------------------------------------------------------------- build pages
 
 class BuildListView(ttk.Frame):
@@ -3096,6 +3286,7 @@ class App(tk.Tk):
         m = tk.Menu(menubar, tearoff=0)
         m.add_command(label="Open Build File…", accelerator=f"{mod}+O", command=self.open_build_file)
         m.add_command(label="Open Scan File…", command=self.open_scan_file)
+        m.add_command(label="Scan Unraid Server…", command=self.scan_unraid)
         m.add_separator()
         m.add_command(label="Import Parts from CSV…", command=self.import_csv)
         m.add_command(label="Export All Parts to CSV…", command=self.export_csv)
@@ -3598,8 +3789,13 @@ class App(tk.Tk):
             build_id, ids = result
             self.data_changed(select_id=ids[0] if ids else None)
 
+    def scan_unraid(self):
+        data = UnraidScanDialog(self).result
+        if data:
+            self.review_scan(data)
+
     def open_scan_file(self):
-        path = filedialog.askopenfilename(filetypes=[("PC scan file", "*.pcscan"), ("All files", "*.*")])
+        path = filedialog.askopenfilename(filetypes=[("Scan files", "*.pcscan *.txt"), ("All files", "*.*")])
         if not path:
             return
         try:
@@ -3799,6 +3995,8 @@ class App(tk.Tk):
             "• Right-click parts to add them to a build or take them out.\n"
             "• “Scan This PC” reads this computer's CPU, board, RAM, graphics, drives and monitors. "
             "You check each part (untick or fix any detail) and choose Add or Skip before anything is saved.\n"
+            "• File → Scan Unraid Server gives you one command to paste into the server's terminal; "
+            "its hardware comes back here for the same review.\n"
             "• “Add from Listing” reads a part from a store page you've copied (Ctrl+A, Ctrl+C) and pasted in.\n\n"
             "Finding parts\n"
             "• The button next to the search box picks which fields search looks in. "

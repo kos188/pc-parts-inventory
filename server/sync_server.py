@@ -21,6 +21,11 @@ API (JSON; send "Authorization: Bearer <SYNC_TOKEN>")
   GET    /api/shared/<name>           -> {name, rev, updated_at, doc}   (rev null if never saved)
   PUT    /api/shared/<name>           body {base_rev, updated_at, doc, force?} -> {rev} | 409 {rev}
          Shared settings for every app; "fields" holds the custom field definitions.
+  GET    /api/scan-script             -> the hardware scan script for the Unraid host (text, bash)
+  POST   /api/scans                   body: the script's output (text) -> {id}
+  GET    /api/scans                   -> {"scans": [{id, host, received_at, size}]}  (newest first)
+  GET    /api/scans/<id>              -> {id, host, received_at, text}
+         The app's "Scan Unraid Server" gives you a command to run on the server; its scan lands here.
 The web page at / lists the builds and lets you download them (browser asks for the token as password).
 """
 
@@ -31,6 +36,7 @@ import json
 import os
 import re
 import sqlite3
+import secrets
 import sys
 import threading
 from datetime import datetime, timezone
@@ -39,7 +45,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 APP_ID = "pc-parts-inventory-sync"
-API_VERSION = 2  # 2: /api/shared
+API_VERSION = 3  # 2: /api/shared  3: /api/scans
+KEEP_SCANS = 20
+SCAN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$")
+SCAN_SCRIPT = Path(__file__).resolve().parent / "scan_unraid.sh"
 BUILD_FILE_FORMAT = "pc-parts-inventory-build"
 MAX_BODY = 5 * 1024 * 1024
 UID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
@@ -75,6 +84,45 @@ class Store:
                 filename TEXT)""")
             c.execute("""CREATE TABLE IF NOT EXISTS shared (
                 name TEXT PRIMARY KEY, rev INTEGER NOT NULL, updated_at TEXT, doc TEXT)""")
+
+    # ---- hardware scans (text files in scans/, newest KEEP_SCANS kept)
+    @property
+    def scan_dir(self):
+        d = self.data_dir / "scans"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    @staticmethod
+    def scan_host(text):
+        m = re.search(r"^#PCSCAN-SECTION hostname\n([^\n#]+)", text, re.M)
+        return m.group(1).strip()[:64] if m else ""
+
+    def add_scan(self, text):
+        sid = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3)
+        with WRITE_LOCK:
+            (self.scan_dir / f"{sid}.txt").write_text(text, encoding="utf-8")
+            for old in sorted(self.scan_dir.glob("*.txt"), reverse=True)[KEEP_SCANS:]:
+                old.unlink(missing_ok=True)
+        return sid
+
+    def scans(self):
+        out = []
+        for f in sorted(self.scan_dir.glob("*.txt"), reverse=True):
+            text = f.read_text(encoding="utf-8", errors="replace")
+            stamp = f.stem.split("-")[0]
+            out.append({"id": f.stem, "host": self.scan_host(text), "size": len(text),
+                        "received_at": datetime.strptime(stamp, "%Y%m%dT%H%M%SZ")
+                        .replace(tzinfo=timezone.utc).isoformat(timespec="seconds")})
+        return out
+
+    def get_scan(self, sid):
+        if not SCAN_ID_RE.match(sid or ""):
+            return None
+        f = self.scan_dir / f"{sid}.txt"
+        if not f.exists():
+            return None
+        info = next((s for s in self.scans() if s["id"] == sid), {})
+        return {**info, "text": f.read_text(encoding="utf-8", errors="replace")}
 
     def get_shared(self, name):
         with self.connect() as c:
@@ -246,6 +294,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.deny()
             if parts == ["api", "builds"]:
                 return self.send_json(200, {"builds": self.store.list(), "server_time": now()})
+            if parts == ["api", "scan-script"]:
+                try:
+                    return self.send_body(200, SCAN_SCRIPT.read_text(encoding="utf-8"), "text/x-shellscript; charset=utf-8")
+                except OSError:
+                    return self.send_json(404, {"error": "scan script missing from the server"})
+            if parts == ["api", "scans"]:
+                return self.send_json(200, {"scans": self.store.scans()})
+            if len(parts) == 3 and parts[1] == "scans":
+                scan = self.store.get_scan(parts[2])
+                if scan is None:
+                    return self.send_json(404, {"error": "no such scan"})
+                return self.send_json(200, scan)
             if len(parts) == 3 and parts[1] == "shared" and SHARED_RE.match(parts[2]):
                 return self.send_json(200, self.store.get_shared(parts[2]))
             if len(parts) == 3 and parts[1] == "builds":
@@ -296,6 +356,20 @@ class Handler(BaseHTTPRequestHandler):
         ok, rev = self.store.put(parts[2], build, body.get("updated_at"), body.get("base_rev"),
                                  bool(body.get("force")))
         self.send_json(200 if ok else 409, {"rev": rev})
+
+    def do_POST(self):
+        url, parts = self.route()
+        if not self.authorized():
+            return self.deny()
+        if parts != ["api", "scans"]:
+            return self.send_json(404, {"error": "not found"})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            return self.send_json(413, {"error": "scan too large"})
+        text = self.rfile.read(length).decode("utf-8", "replace")
+        if not text.lstrip().startswith("#PCSCAN-RAW"):
+            return self.send_json(400, {"error": "not a PC Parts Inventory scan"})
+        return self.send_json(200, {"id": self.store.add_scan(text)})
 
     def do_DELETE(self):
         url, parts = self.route()
