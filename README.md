@@ -25,7 +25,8 @@ After that, the app updates itself.
 Every push also runs **Actions → Build apps**, and you can download test builds from that run's **Artifacts** section:
 
 - `PC-Parts-Inventory-Windows`: a single portable `.exe`. It keeps `inventory.db` next to the exe.
-- `PC-Parts-Inventory-macOS`: a zipped `.app`. Data goes in `~/Library/Application Support/PC Parts Inventory`.
+- `PC-Parts-Inventory-macOS`: a zipped `.app` for every Mac, Intel and Apple Silicon (macOS 11 or newer, including
+  older Intel Macs running a newer macOS through OpenCore Legacy Patcher). Data goes in `~/Library/Application Support/PC Parts Inventory`.
   The app isn't signed, so the first time you open it, right-click it and choose **Open**.
 - `PC-Parts-Inventory-Linux-x86_64` / `-arm64`: a `.tar.gz` holding one program file. Data goes in `~/.local/share/pc-parts-inventory`.
 

@@ -44,14 +44,23 @@ jobs:
 
   macos:
     needs: test
-    runs-on: macos-latest   # Apple Silicon (M1 and newer)
+    runs-on: macos-latest
     env:
       MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
+      # python.org's Python is universal2 (Intel and Apple Silicon), so the app built with it runs on every Mac
+      # from macOS 11 on, Intel ones included. (setup-python's Python is Apple Silicon only.)
+      - name: Install python.org's universal2 Python 3.13
+        run: |
+          for v in $(curl -fsSL https://www.python.org/ftp/python/ | grep -oE 'href="3\.13\.[0-9]+/"' \
+                     | grep -oE '3\.13\.[0-9]+' | sort -t. -k3 -rn); do
+            if curl -fsSLo python.pkg "https://www.python.org/ftp/python/$v/python-$v-macos11.pkg"; then break; fi
+          done
+          test -s python.pkg || { echo "Couldn't download Python from python.org"; exit 1; }
+          sudo installer -pkg python.pkg -target /
+          echo "/Library/Frameworks/Python.framework/Versions/3.13/bin" >> "$GITHUB_PATH"
+          rm python.pkg
       - name: Import Developer ID certificate (skipped if the secret isn't set)
         if: env.MACOS_CERT_P12 != ''
         env:
@@ -66,6 +75,7 @@ jobs:
           rm cert.p12
       - run: bash build_macos.sh
         env:
+          MAC_ARCH: universal2   # fail rather than quietly build for one kind of Mac
           MACOS_SIGN_ID: ${{ secrets.MACOS_SIGN_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}

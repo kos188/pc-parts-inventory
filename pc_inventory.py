@@ -40,7 +40,7 @@ if IS_LINUX and getattr(sys, "frozen", False):
     else:
         os.environ.pop("LD_LIBRARY_PATH", None)
 
-APP_VERSION = "1.5.0"  # bump this, then push a matching tag (v1.1.0) to publish a release
+APP_VERSION = "1.5.1"  # bump this, then push a matching tag (v1.1.0) to publish a release
 UPDATE_REPO = "kos188/pc-parts-inventory"
 
 
